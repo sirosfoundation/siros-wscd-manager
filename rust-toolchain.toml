@@ -13,7 +13,7 @@
 # To bump: change `channel` to the new release (Dependabot's `rust-toolchain`
 # ecosystem opens this PR monthly), then run fmt, clippy and the tests.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 targets = ["wasm32-unknown-unknown"]
