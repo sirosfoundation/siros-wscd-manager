@@ -70,6 +70,7 @@ struct ExportedPluginState {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(try_from = "StoredFidoKeyRecord")]
 struct StoredFidoKey {
     /// Plugin-assigned key identifier (e.g., "fido-0").
     kid: String,
@@ -79,12 +80,21 @@ struct StoredFidoKey {
     credential_id: Vec<u8>,
     /// previewSign-generated signing key handle.
     key_handle: Vec<u8>,
-    /// Public key x-coordinate: 32 octets for P-256, 48 for BLS12-381 G1.
-    /// The width is what says which curve — see [`Self::key_algorithm`].
+    /// The algorithm this key signs with, recorded when the key is made.
+    /// This decides how `sign` treats its input and which JWK
+    /// `export_public_key` writes. Never inferred from the coordinate
+    /// width, except once, for a record written before this field existed:
+    /// see [`StoredFidoKeyRecord`].
+    key_algorithm: Algorithm,
+    /// Public key x-coordinate, as wide as `key_algorithm`'s curve requires
+    /// (checked on load against [`coordinate_len`]).
     pub_x: Vec<u8>,
     /// Public key y-coordinate, same width as `pub_x`.
     pub_y: Vec<u8>,
-    /// COSE algorithm identifier.
+    /// COSE algorithm identifier the authenticator reported for the
+    /// generated key. Kept for the record only: for a BLS key it is an
+    /// unregistered placeholder that may be reassigned, so `key_algorithm`
+    /// is what decides how the key is used.
     algorithm: i64,
     /// Raw attestation object from makeCredential.
     attestation_object: Vec<u8>,
@@ -120,8 +130,113 @@ struct StoredFidoKey {
     created_at: i64,
 }
 
+/// Persisted shape of [`StoredFidoKey`]. It differs only in that
+/// `key_algorithm` may be missing: records written before that field
+/// existed have none.
+///
+/// Converting it is where every stored key's algorithm is settled and
+/// checked, so a [`StoredFidoKey`] in memory always has one that matches
+/// its coordinates.
+#[derive(Deserialize)]
+struct StoredFidoKeyRecord {
+    kid: String,
+    credential_id: Vec<u8>,
+    key_handle: Vec<u8>,
+    #[serde(default)]
+    key_algorithm: Option<Algorithm>,
+    pub_x: Vec<u8>,
+    pub_y: Vec<u8>,
+    algorithm: i64,
+    attestation_object: Vec<u8>,
+    #[serde(default)]
+    has_dedicated_hardware_chain: bool,
+    client_data_hash: Vec<u8>,
+    #[serde(default)]
+    arkg_kh_and_ctx: Option<(Vec<u8>, Vec<u8>)>,
+    created_at: i64,
+}
+
+impl TryFrom<StoredFidoKeyRecord> for StoredFidoKey {
+    type Error = String;
+
+    fn try_from(r: StoredFidoKeyRecord) -> std::result::Result<Self, Self::Error> {
+        let width = r.pub_x.len();
+        if r.pub_y.len() != width {
+            return Err(format!(
+                "stored key '{}' has mismatched coordinate widths ({width} vs {})",
+                r.kid,
+                r.pub_y.len(),
+            ));
+        }
+        let key_algorithm = match r.key_algorithm {
+            Some(algorithm) => {
+                // The width is only a consistency check on the recorded
+                // algorithm, never a substitute for it.
+                let expected = coordinate_len(algorithm).ok_or_else(|| {
+                    format!(
+                        "stored key '{}' records algorithm {algorithm}, which this plugin does not hold",
+                        r.kid
+                    )
+                })?;
+                if width != expected {
+                    return Err(format!(
+                        "stored key '{}' records algorithm {algorithm} but has a {width}-octet x coordinate; expected {expected}",
+                        r.kid
+                    ));
+                }
+                algorithm
+            }
+            // Legacy record: before `key_algorithm` existed this plugin only
+            // ever made P-256 and BLS12-381 G1 keys, so the width was
+            // unambiguous for those records, and only for those.
+            None => legacy_algorithm_from_width(width).ok_or_else(|| {
+                format!(
+                    "stored key '{}' has no recorded algorithm and a {width}-octet x coordinate; expected {P256_COORDINATE_LEN} (P-256) or {} (BLS12-381 G1)",
+                    r.kid,
+                    preview_sign_protocol::BLS12381_G1_COORDINATE_LEN,
+                )
+            })?,
+        };
+        Ok(Self {
+            kid: r.kid,
+            credential_id: r.credential_id,
+            key_handle: r.key_handle,
+            key_algorithm,
+            pub_x: r.pub_x,
+            pub_y: r.pub_y,
+            algorithm: r.algorithm,
+            attestation_object: r.attestation_object,
+            has_dedicated_hardware_chain: r.has_dedicated_hardware_chain,
+            client_data_hash: r.client_data_hash,
+            arkg_kh_and_ctx: r.arkg_kh_and_ctx,
+            created_at: r.created_at,
+        })
+    }
+}
+
 /// Width of one P-256 affine coordinate, in octets.
 const P256_COORDINATE_LEN: usize = 32;
+
+/// Width of one affine public-key coordinate for a key of `algorithm`, as
+/// this plugin stores it; `None` for an algorithm this plugin never holds.
+fn coordinate_len(algorithm: Algorithm) -> Option<usize> {
+    match algorithm {
+        Algorithm::ES256 => Some(P256_COORDINATE_LEN),
+        Algorithm::Bls12381G1Schnorr => Some(preview_sign_protocol::BLS12381_G1_COORDINATE_LEN),
+        Algorithm::EdDSA => None,
+    }
+}
+
+/// The algorithm of a record written before `key_algorithm` was stored.
+/// Those records can only be P-256 or BLS12-381 G1 keys, which differ in
+/// width. Never used for a record that names its algorithm.
+fn legacy_algorithm_from_width(width: usize) -> Option<Algorithm> {
+    match width {
+        P256_COORDINATE_LEN => Some(Algorithm::ES256),
+        preview_sign_protocol::BLS12381_G1_COORDINATE_LEN => Some(Algorithm::Bls12381G1Schnorr),
+        _ => None,
+    }
+}
 
 /// Context string for this plugin's ARKG-derived signing keys - see
 /// [`crate::arkg::derive_public_key`]'s doc comment for what `ctx` is
@@ -157,34 +272,12 @@ impl Fido2SignPlugin {
     /// private key material. The caller should still protect this data
     /// (the credential handles are opaque authenticator secrets).
     pub fn from_state(transport: Box<dyn Ctap2Transport>, state_bytes: &[u8]) -> Result<Self> {
+        // Each key's algorithm is settled and checked against its
+        // coordinates while it is decoded (see `StoredFidoKeyRecord`), so an
+        // unreadable record fails here, where the message can say what is
+        // wrong, instead of later as a signature over the wrong curve.
         let exported: ExportedPluginState = serde_json::from_slice(state_bytes)
             .map_err(|e| WscdError::Serialization(e.to_string()))?;
-
-        // Every stored key's curve is inferred from its coordinate width
-        // (see `key_algorithm`), so a key whose width is neither must not be
-        // silently filed under the fallback. Rejecting here makes an
-        // unreadable record loud at load, where the message can say what is
-        // wrong, instead of surfacing later as a signature over the wrong
-        // curve or a JWK with empty coordinates.
-        for key in &exported.keys {
-            let width = key.pub_x.len();
-            if width != P256_COORDINATE_LEN
-                && width != preview_sign_protocol::BLS12381_G1_COORDINATE_LEN
-            {
-                return Err(WscdError::Serialization(format!(
-                    "stored key '{}' has a {width}-octet x coordinate; expected {P256_COORDINATE_LEN} (P-256) or {} (BLS12-381 G1)",
-                    key.kid,
-                    preview_sign_protocol::BLS12381_G1_COORDINATE_LEN,
-                )));
-            }
-            if key.pub_y.len() != width {
-                return Err(WscdError::Serialization(format!(
-                    "stored key '{}' has mismatched coordinate widths ({width} vs {})",
-                    key.kid,
-                    key.pub_y.len(),
-                )));
-            }
-        }
 
         Ok(Self {
             transport,
@@ -264,7 +357,7 @@ impl Fido2SignPlugin {
     }
 
     fn build_public_key_jwk(key: &StoredFidoKey) -> serde_json::Value {
-        if matches!(Self::key_algorithm(key), Algorithm::Bls12381G1Schnorr) {
+        if matches!(key.key_algorithm, Algorithm::Bls12381G1Schnorr) {
             // No registered JWK encoding for BLS12-381 G1 exists yet, and
             // the COSE algorithm is itself a placeholder, so this shape is
             // provisional. It reports the affine coordinates exactly as the
@@ -300,11 +393,26 @@ impl Fido2SignPlugin {
     fn store_generated_key(
         &self,
         result: preview_sign_protocol::MakeCredentialResult,
+        key_algorithm: Algorithm,
         pub_x: Vec<u8>,
         pub_y: Vec<u8>,
         arkg_kh_and_ctx: Option<(Vec<u8>, Vec<u8>)>,
         client_data_hash: &[u8],
     ) -> Result<WscdGeneratedKey> {
+        // The same check a stored record gets on load: a key whose
+        // coordinates do not fit its algorithm is refused here, rather than
+        // recorded and then failing every later restore.
+        let expected = coordinate_len(key_algorithm).ok_or_else(|| WscdError::Unsupported {
+            plugin: self.id().to_string(),
+            op: format!("store a {key_algorithm} key"),
+        })?;
+        if pub_x.len() != expected || pub_y.len() != expected {
+            return Err(WscdError::Crypto(format!(
+                "authenticator returned {}/{}-octet coordinates for a {key_algorithm} key; expected {expected}",
+                pub_x.len(),
+                pub_y.len(),
+            )));
+        }
         let now = Self::now_unix();
         let has_dedicated_hardware_chain =
             preview_sign_protocol::attestation_object_has_dedicated_hardware_chain(
@@ -317,6 +425,7 @@ impl Fido2SignPlugin {
             kid: String::new(),
             credential_id: result.credential_id,
             key_handle: result.generated_key.key_handle,
+            key_algorithm,
             pub_x,
             pub_y,
             algorithm: result.generated_key.algorithm,
@@ -335,27 +444,6 @@ impl Fido2SignPlugin {
             kid: KeyId(kid),
             public_key_jwk,
         })
-    }
-
-    /// The [`Algorithm`] a stored key was created for.
-    ///
-    /// Recovered from the key's own record rather than assumed, so
-    /// `list_keys` and `sign` cannot disagree about what a key is.
-    ///
-    /// Keyed on the coordinate width, not on the stored COSE identifier.
-    /// The BLS identifier is a placeholder expected to change once it is
-    /// registered, and classifying by it would mean a key created under a
-    /// future id falls through to the ES256 branch — where it would be
-    /// hashed a second time and DER-parsed, both wrong, both silent.
-    /// A coordinate is 32 octets on P-256 and 48 on BLS12-381 G1, which is
-    /// a property of the key itself rather than of a number that may be
-    /// reassigned.
-    fn key_algorithm(key: &StoredFidoKey) -> Algorithm {
-        if key.pub_x.len() == preview_sign_protocol::BLS12381_G1_COORDINATE_LEN {
-            Algorithm::Bls12381G1Schnorr
-        } else {
-            Algorithm::ES256
-        }
     }
 
     /// Returns the signature, whether the assertion carried the UV flag, and
@@ -386,7 +474,7 @@ impl Fido2SignPlugin {
                 key.credential_id.clone(),
                 key.key_handle.clone(),
                 key.arkg_kh_and_ctx.clone(),
-                Self::key_algorithm(key),
+                key.key_algorithm,
             )
         };
 
@@ -575,11 +663,19 @@ impl WscdPlugin for Fido2SignPlugin {
         if bbs_keybind {
             // A real authenticator reports x and y separately, exactly like
             // a P-256 key but 48 octets wide - so they go in the same two
-            // fields, and the width is what distinguishes the two curves.
+            // fields. The curve is recorded with the key, not read from
+            // the width.
             let (x, y) = preview_sign_protocol::decode_cose_bls12381_g1_public_key(
                 &result.generated_key.public_key_cose,
             )?;
-            let generated = self.store_generated_key(result, x, y, None, &client_data_hash)?;
+            let generated = self.store_generated_key(
+                result,
+                Algorithm::Bls12381G1Schnorr,
+                x,
+                y,
+                None,
+                &client_data_hash,
+            )?;
             progress.on_progress(OperationProgress::Complete).await;
             return Ok(generated);
         }
@@ -605,8 +701,14 @@ impl WscdPlugin for Fido2SignPlugin {
             }
         };
 
-        let generated =
-            self.store_generated_key(result, pub_x, pub_y, arkg_kh_and_ctx, &client_data_hash)?;
+        let generated = self.store_generated_key(
+            result,
+            Algorithm::ES256,
+            pub_x,
+            pub_y,
+            arkg_kh_and_ctx,
+            &client_data_hash,
+        )?;
         progress.on_progress(OperationProgress::Complete).await;
         Ok(generated)
     }
@@ -717,7 +819,7 @@ impl WscdPlugin for Fido2SignPlugin {
             .values()
             .map(|k| KeyInfo {
                 kid: KeyId(k.kid.clone()),
-                algorithm: Self::key_algorithm(k),
+                algorithm: k.key_algorithm,
                 plugin_id: "fido2".to_string(),
                 created_at: k.created_at,
             })
@@ -966,50 +1068,110 @@ mod state_persistence_tests {
         }
     }
 
-    /// A stored BLS key must stay classified as BLS even if the COSE
-    /// algorithm identifier is not the one we know about.
-    ///
-    /// That identifier is an unregistered placeholder; if it is reassigned,
-    /// classifying by it would drop the key into the ES256 branch, where it
-    /// would be hashed a second time and DER-parsed. Both wrong, both
-    /// silent, and only visible as a proof that fails to verify much later.
-    #[test]
-    fn key_algorithm_follows_key_shape_not_the_placeholder_alg_id() {
-        let bls = |algorithm| StoredFidoKey {
+    fn stored_key(key_algorithm: Algorithm, width: usize, cose_alg: i64) -> StoredFidoKey {
+        StoredFidoKey {
             kid: "fido-0".to_string(),
             credential_id: vec![],
             key_handle: vec![],
-            // 48-octet coordinates: this is what makes it a BLS key.
-            pub_x: vec![0xa1u8; 48],
-            pub_y: vec![0xa2u8; 48],
-            algorithm,
+            key_algorithm,
+            pub_x: vec![0xa1u8; width],
+            pub_y: vec![0xa2u8; width],
+            algorithm: cose_alg,
             attestation_object: vec![],
             has_dedicated_hardware_chain: false,
             client_data_hash: vec![],
             arkg_kh_and_ctx: None,
             created_at: 0,
+        }
+    }
+
+    fn load_keys(keys: serde_json::Value) -> Result<Fido2SignPlugin> {
+        let blob = serde_json::json!({ "keys": keys });
+        Fido2SignPlugin::from_state(
+            Box::new(UnusedTransport),
+            serde_json::to_vec(&blob).unwrap().as_slice(),
+        )
+    }
+
+    async fn listed_algorithm(plugin: &Fido2SignPlugin) -> Algorithm {
+        let keys = plugin.list_keys().await.unwrap();
+        assert_eq!(keys.len(), 1);
+        keys[0].algorithm
+    }
+
+    /// The recorded algorithm decides, whatever the COSE identifier says.
+    /// That identifier is an unregistered placeholder for BLS; classifying
+    /// by it would drop a BLS key into the ES256 branch, where it would be
+    /// hashed a second time and DER-parsed.
+    #[tokio::test]
+    async fn the_recorded_algorithm_decides_not_the_cose_placeholder() {
+        for alg in [
+            preview_sign_protocol::ECSDSA_BLS12381_BP1_SHA256_SEC1,
+            -9999,
+            -65610,
+            -7,
+            0,
+        ] {
+            let key = stored_key(Algorithm::Bls12381G1Schnorr, 48, alg);
+            let plugin = load_keys(serde_json::json!([key])).unwrap();
+            assert_eq!(
+                listed_algorithm(&plugin).await,
+                Algorithm::Bls12381G1Schnorr,
+                "a key recorded as BLS stays BLS whatever alg {alg} says"
+            );
+        }
+        let plugin = load_keys(serde_json::json!([stored_key(Algorithm::ES256, 32, -7)])).unwrap();
+        assert_eq!(listed_algorithm(&plugin).await, Algorithm::ES256);
+    }
+
+    /// A record whose coordinates do not fit its recorded algorithm is
+    /// refused at load. In particular a 48-octet key that is not BLS (a
+    /// P-384 key, say) is never read as BLS because of its width.
+    #[test]
+    fn a_recorded_algorithm_that_does_not_fit_the_coordinates_is_refused() {
+        for (algorithm, width) in [
+            (Algorithm::ES256, 48),
+            (Algorithm::Bls12381G1Schnorr, 32),
+            (Algorithm::EdDSA, 32),
+        ] {
+            let key = stored_key(algorithm, width, -7);
+            let err = load_keys(serde_json::json!([key]))
+                .err()
+                .unwrap_or_else(|| panic!("{algorithm} with {width}-octet coordinates loaded"));
+            assert!(
+                matches!(err, WscdError::Serialization(_)),
+                "unexpected error {err:?}"
+            );
+        }
+    }
+
+    /// A record written before `key_algorithm` existed loads with the
+    /// algorithm its width implied then, and the next export records it.
+    #[tokio::test]
+    async fn a_legacy_record_without_an_algorithm_derives_it_from_the_width() {
+        let legacy = |width: usize| {
+            let mut key = serde_json::to_value(stored_key(Algorithm::ES256, width, -7)).unwrap();
+            key.as_object_mut().unwrap().remove("key_algorithm");
+            key
         };
 
-        assert_eq!(
-            Fido2SignPlugin::key_algorithm(&bls(
-                preview_sign_protocol::ECSDSA_BLS12381_BP1_SHA256_SEC1
-            )),
-            Algorithm::Bls12381G1Schnorr
-        );
-        // A future/registered identifier, or simply a different one.
-        for alg in [-9999, -65610, -7, 0] {
+        for (width, expected) in [(32, Algorithm::ES256), (48, Algorithm::Bls12381G1Schnorr)] {
+            let plugin = load_keys(serde_json::json!([legacy(width)])).unwrap();
+            assert_eq!(listed_algorithm(&plugin).await, expected);
+
+            let exported: serde_json::Value =
+                serde_json::from_slice(&plugin.export_state().unwrap()).unwrap();
             assert_eq!(
-                Fido2SignPlugin::key_algorithm(&bls(alg)),
-                Algorithm::Bls12381G1Schnorr,
-                "a key with a compressed public point is BLS whatever alg {alg} says"
+                exported["keys"][0]["key_algorithm"],
+                serde_json::to_value(expected).unwrap(),
+                "the re-exported record names its algorithm"
             );
         }
 
-        // And a P-256 key stays ES256.
-        let mut ec = bls(-7);
-        ec.pub_x = vec![0u8; 32];
-        ec.pub_y = vec![0u8; 32];
-        assert_eq!(Fido2SignPlugin::key_algorithm(&ec), Algorithm::ES256);
+        assert!(
+            load_keys(serde_json::json!([legacy(40)])).is_err(),
+            "a legacy width that was never P-256 or BLS is refused"
+        );
     }
 
     fn sample_exported_state() -> ExportedPluginState {
@@ -1028,6 +1190,7 @@ mod state_persistence_tests {
                 kid: "fido-0".to_string(),
                 credential_id: vec![1, 2, 3],
                 key_handle: vec![4, 5, 6],
+                key_algorithm: Algorithm::ES256,
                 pub_x: vec![0u8; 32],
                 pub_y: vec![0u8; 32],
                 algorithm: -7,
@@ -1191,6 +1354,7 @@ mod state_persistence_tests {
         let generated = plugin
             .store_generated_key(
                 with_chain_result,
+                Algorithm::ES256,
                 vec![0u8; 32],
                 vec![1u8; 32],
                 None,
@@ -1216,6 +1380,7 @@ mod state_persistence_tests {
         let generated = plugin
             .store_generated_key(
                 no_chain_result,
+                Algorithm::ES256,
                 vec![2u8; 32],
                 vec![3u8; 32],
                 None,
@@ -1228,6 +1393,36 @@ mod state_persistence_tests {
             CertificationLevel::Unattested,
             "a \"none\"-format attestation object must end up as Unattested"
         );
+    }
+
+    /// A freshly generated key whose coordinates do not fit its algorithm
+    /// is refused before it is stored, so it can never make the exported
+    /// state unloadable.
+    #[test]
+    fn store_generated_key_refuses_coordinates_that_do_not_fit_the_algorithm() {
+        let plugin = Fido2SignPlugin::new(Box::new(UnusedTransport));
+        let result = || preview_sign_protocol::MakeCredentialResult {
+            credential_id: b"cred".to_vec(),
+            generated_key: preview_sign_protocol::GeneratedKey {
+                key_handle: b"kh".to_vec(),
+                public_key_cose: vec![],
+                algorithm: -7,
+                attestation_object: vec![],
+            },
+        };
+        for (algorithm, x, y) in [
+            (Algorithm::ES256, 48, 48),
+            (Algorithm::ES256, 32, 31),
+            (Algorithm::Bls12381G1Schnorr, 32, 32),
+        ] {
+            let err = plugin
+                .store_generated_key(result(), algorithm, vec![1; x], vec![2; y], None, b"cdh")
+                .expect_err("coordinates that do not fit the algorithm");
+            assert!(matches!(err, WscdError::Crypto(_)), "got {err:?}");
+        }
+        assert!(plugin.lock_state().keys.is_empty());
+        let exported = plugin.export_state().unwrap();
+        Fido2SignPlugin::from_state(Box::new(UnusedTransport), &exported).unwrap();
     }
 
     /// A blob exported before `has_dedicated_hardware_chain` existed on the
