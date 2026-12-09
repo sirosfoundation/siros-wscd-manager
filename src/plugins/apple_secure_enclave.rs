@@ -8,8 +8,8 @@ use crate::callbacks::{AuthCallback, ProgressCallback, SecureEnclaveCallback};
 use crate::error::{Result, WscdError};
 use crate::traits::WscdPlugin;
 use crate::types::{
-    Algorithm, AttestationChain, AuthMethod, CertificationLevel, GeneratedKey, KeyId, KeyInfo,
-    KeyStorageType, MigrationResult, OperationProgress, SecurityProperties, Signature,
+    Algorithm, AttestationChain, AuthMethod, CertificationLevel, GeneratedKey, KeyForm, KeyId,
+    KeyInfo, KeyStorageType, MigrationResult, OperationProgress, SecurityProperties, Signature,
 };
 
 /// Apple Secure Enclave WSCD plugin.
@@ -176,6 +176,12 @@ impl WscdPlugin for AppleSecureEnclavePlugin {
         // SecAccessControl at creation and enforced transparently inside
         // the host's CryptoKit call, the same way a softkey needs none.
         AuthMethod::None
+    }
+
+    fn supported_key_forms(&self) -> Vec<KeyForm> {
+        // The Secure Enclave signs P-256 only (CryptoKit has no
+        // SecureEnclave Ed25519/Ed448 API), so only the EC2 form.
+        vec![KeyForm::Ec2]
     }
 
     async fn generate_key(
@@ -513,11 +519,13 @@ mod tests {
     #[tokio::test]
     async fn rejects_non_es256_algorithms() {
         let plugin = plugin();
-        let err = plugin
-            .generate_key(Algorithm::EdDSA, &FakeAuth, &NoopProgress)
-            .await
-            .expect_err("EdDSA has no Secure Enclave support");
-        assert!(matches!(err, WscdError::Unsupported { .. }));
+        for algorithm in [Algorithm::EdDSA, Algorithm::Ed25519, Algorithm::Ed448] {
+            let err = plugin
+                .generate_key(algorithm, &FakeAuth, &NoopProgress)
+                .await
+                .expect_err("Edwards-curve keys have no Secure Enclave support");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+        }
 
         let err = plugin
             .generate_key(Algorithm::Bls12381G1Schnorr, &FakeAuth, &NoopProgress)

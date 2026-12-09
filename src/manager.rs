@@ -8,9 +8,9 @@ use crate::factors::{FactorCapability, SignOptions, SignOutcome};
 use crate::traits::WscdPlugin;
 use crate::types::{
     ActivateLifecycleRequest, ActivationOutcome, Algorithm, AttestationChain, CertificationLevel,
-    DestroyLifecycleRequest, DestructionOutcome, GeneratedKey, KeyId, KeyInfo, LifecycleStatus,
-    MigrationResult, RegisterLifecycleRequest, RegistrationOutcome, RotateLifecycleRequest,
-    RotationOutcome, SecurityProperties, Signature,
+    DestroyLifecycleRequest, DestructionOutcome, GeneratedKey, KeyForm, KeyId, KeyInfo,
+    LifecycleStatus, MigrationResult, RegisterLifecycleRequest, RegistrationOutcome,
+    RotateLifecycleRequest, RotationOutcome, SecurityProperties, Signature,
 };
 
 /// Central manager that routes key operations to the appropriate plugin.
@@ -72,6 +72,16 @@ impl WscdManager {
     /// Get a plugin by its ID (public, for FFI/export use).
     pub fn get_plugin_by_id(&self, id: &str) -> Result<Arc<dyn WscdPlugin>> {
         self.get_plugin(id)
+    }
+
+    /// Which key forms the named plugin can generate and hold — the
+    /// plugin's own side-effect-free report
+    /// ([`WscdPlugin::supported_key_forms`]), surfaced for callers that
+    /// order plugins (hardware first, software fallback) BEFORE
+    /// generating, so a plugin that cannot hold the requested form is
+    /// never tried. `NoPlugin` for an id nothing registered under.
+    pub fn supported_key_forms(&self, plugin_id: &str) -> Result<Vec<KeyForm>> {
+        Ok(self.get_plugin(plugin_id)?.supported_key_forms())
     }
 
     /// Bind existing keys to the plugin that holds them, so that operations
@@ -536,6 +546,9 @@ mod kid_collision_tests {
         fn auth_method(&self) -> AuthMethod {
             AuthMethod::None
         }
+        fn supported_key_forms(&self) -> Vec<KeyForm> {
+            vec![KeyForm::Ec2]
+        }
         async fn generate_key(
             &self,
             _: Algorithm,
@@ -683,6 +696,9 @@ mod generate_key_for_level_tests {
         }
         fn auth_method(&self) -> AuthMethod {
             AuthMethod::None
+        }
+        fn supported_key_forms(&self) -> Vec<KeyForm> {
+            vec![KeyForm::Ec2]
         }
         async fn generate_key(
             &self,

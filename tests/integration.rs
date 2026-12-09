@@ -474,6 +474,10 @@ mod tests {
             siros_wscd_manager::AuthMethod::None
         }
 
+        fn supported_key_forms(&self) -> Vec<siros_wscd_manager::types::KeyForm> {
+            Vec::new()
+        }
+
         async fn generate_key(
             &self,
             _algorithm: Algorithm,
@@ -654,6 +658,10 @@ mod tests {
 
         fn auth_method(&self) -> siros_wscd_manager::AuthMethod {
             siros_wscd_manager::AuthMethod::None
+        }
+
+        fn supported_key_forms(&self) -> Vec<siros_wscd_manager::types::KeyForm> {
+            self.inner.supported_key_forms()
         }
 
         async fn generate_key(

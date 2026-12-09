@@ -19,8 +19,8 @@ use siros_wscd_manager::manager::WscdManager;
 use siros_wscd_manager::plugins::softkey::SoftkeyPlugin;
 use siros_wscd_manager::traits::WscdPlugin;
 use siros_wscd_manager::types::{
-    Algorithm, AttestationChain, AuthMethod, CertificationLevel, GeneratedKey, KeyId, KeyInfo,
-    KeyStorageType, Secret, SecurityProperties, Signature,
+    Algorithm, AttestationChain, AuthMethod, CertificationLevel, GeneratedKey, KeyForm, KeyId,
+    KeyInfo, KeyStorageType, Secret, SecurityProperties, Signature,
 };
 
 struct StubAuth;
@@ -80,6 +80,11 @@ impl WscdPlugin for RecordingPlugin {
     }
     fn auth_method(&self) -> AuthMethod {
         AuthMethod::None
+    }
+
+    fn supported_key_forms(&self) -> Vec<KeyForm> {
+        // What its fabricated ES256-shaped `public_key_jwk` claims to be.
+        vec![KeyForm::Ec2]
     }
 
     async fn generate_key(
@@ -554,7 +559,9 @@ async fn plugins_refuse_algorithms_they_cannot_make() {
     let cases: Vec<(Arc<dyn WscdPlugin>, Vec<Algorithm>)> = vec![
         (
             Arc::new(SoftkeyPlugin::new()),
-            vec![Algorithm::Bls12381G1Schnorr],
+            // Ed448 is an OKP-form algorithm but has no implementation:
+            // refused, never made as the Ed25519 key its form-mates use.
+            vec![Algorithm::Ed448, Algorithm::Bls12381G1Schnorr],
         ),
         (
             Arc::new(
@@ -562,7 +569,12 @@ async fn plugins_refuse_algorithms_they_cannot_make() {
                     UnreachableTransport,
                 )),
             ),
-            vec![Algorithm::ES384, Algorithm::EdDSA],
+            vec![
+                Algorithm::ES384,
+                Algorithm::EdDSA,
+                Algorithm::Ed25519,
+                Algorithm::Ed448,
+            ],
         ),
     ];
 
@@ -665,4 +677,106 @@ async fn es384_requests_pass_over_the_secure_enclave_to_a_plugin_that_can_serve_
         .await
         .unwrap();
     assert_eq!(sig.0.len(), 96);
+}
+
+/// `supported_key_forms` must agree with what each plugin actually makes:
+/// a plugin that generates a key of an algorithm lists that algorithm's
+/// form, and a plugin that refuses EVERY algorithm of a form does not
+/// list it. A wrong report is not a cosmetic bug — a host SDK orders
+/// candidates (hardware first, software fallback) by this report before
+/// generating, so a plugin listing a form it cannot serve is tried (and
+/// its hardware refusal reaches the user), while a plugin omitting a
+/// form it does serve is never tried at all.
+#[tokio::test]
+async fn supported_key_forms_agree_with_what_each_plugin_actually_makes() {
+    struct UnreachableTransport;
+
+    #[async_trait]
+    impl siros_wscd_manager::callbacks::Ctap2Transport for UnreachableTransport {
+        async fn ctap2_send_command(&self, _command: &[u8]) -> Result<Vec<u8>> {
+            panic!("a form this plugin does not list must be refused without a ceremony");
+        }
+    }
+
+    let softkey: Arc<dyn WscdPlugin> = Arc::new(SoftkeyPlugin::new());
+    let fido2: Arc<dyn WscdPlugin> = Arc::new(
+        siros_wscd_manager::plugins::fido2_sign::Fido2SignPlugin::new(Box::new(
+            UnreachableTransport,
+        )),
+    );
+
+    // softkey SERVES an algorithm of every form it lists, so prove it by
+    // really generating one of each (Ed25519, not the legacy EdDSA, so
+    // this doubles as the distinct-algorithm check).
+    let softkey_forms = softkey.supported_key_forms();
+    for algorithm in [Algorithm::ES256, Algorithm::Ed25519] {
+        let generated = softkey
+            .generate_key(algorithm, &StubAuth, &NoopProgress)
+            .await
+            .unwrap_or_else(|e| panic!("softkey must serve {algorithm}: {e}"));
+        assert!(
+            softkey_forms.contains(&algorithm.key_form()),
+            "softkey lists {softkey_forms:?} but generated a {:?} key ({algorithm})",
+            algorithm.key_form()
+        );
+        assert_eq!(
+            generated.public_key_jwk["kty"],
+            match algorithm.key_form() {
+                KeyForm::Ec2 => "EC",
+                KeyForm::Okp => "OKP",
+                KeyForm::Akp => "AKP",
+            },
+            "the generated key's JWK kty must match the reported form"
+        );
+    }
+
+    // fido2 REFUSES every algorithm of the forms it does not list: all
+    // three OKP algorithms must be refused without touching the
+    // authenticator, and OKP must not be in its report.
+    let fido2_forms = fido2.supported_key_forms();
+    assert!(
+        !fido2_forms.contains(&KeyForm::Okp),
+        "fido2 refuses every OKP algorithm, so it must not list the OKP form ({fido2_forms:?})"
+    );
+    for algorithm in [Algorithm::EdDSA, Algorithm::Ed25519, Algorithm::Ed448] {
+        let err = fido2
+            .generate_key(algorithm, &StubAuth, &NoopProgress)
+            .await
+            .expect_err(&format!("fido2 must refuse {algorithm}"));
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+    }
+
+    // And the forms it does list cover the algorithms it serves
+    // (ES256 and the BLS key binding key, both EC2-form — asserted via
+    // the algorithm table, since generating a BLS key needs 5.8-alpha
+    // hardware).
+    for algorithm in [Algorithm::ES256, Algorithm::Bls12381G1Schnorr] {
+        assert!(
+            fido2_forms.contains(&algorithm.key_form()),
+            "fido2 lists {fido2_forms:?} but serves {algorithm} ({:?})",
+            algorithm.key_form()
+        );
+    }
+}
+
+/// The manager surfaces each plugin's own form report by id, and refuses
+/// an id nothing registered under — same fail-closed shape as every
+/// other plugin-addressed operation.
+#[tokio::test]
+async fn manager_reports_each_plugins_forms_by_id() {
+    let mut manager = WscdManager::new(WscdConfig {
+        default_plugin: "softkey".into(),
+        ..Default::default()
+    });
+    manager.register_plugin(Arc::new(SoftkeyPlugin::new()));
+
+    let forms = manager
+        .supported_key_forms("softkey")
+        .expect("the registered plugin's report");
+    assert_eq!(forms, vec![KeyForm::Ec2, KeyForm::Okp]);
+
+    let err = manager
+        .supported_key_forms("no-such-plugin")
+        .expect_err("an unregistered id must not resolve");
+    assert!(matches!(err, WscdError::NoPlugin { .. }), "got {err:?}");
 }

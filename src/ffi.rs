@@ -42,7 +42,15 @@ pub enum FfiAlgorithm {
     /// ECDSA P-384 / SHA-384 (COSE -35). Served by `softkey` and
     /// `android-keystore` (TEE only); every other plugin refuses it.
     ES384,
+    /// Legacy polymorphic EdDSA — has always meant Ed25519 here; see
+    /// [`InternalAlgorithm::EdDSA`]. Prefer `Ed25519`.
     EdDSA,
+    /// Ed25519, fully specified (RFC 8037 §3.1). Served by `softkey`.
+    Ed25519,
+    /// Ed448 (RFC 8037 §3.1, `crv` `Ed448`). No plugin serves it yet:
+    /// every one refuses it with `Unsupported` rather than making an
+    /// Ed25519 key for it.
+    Ed448,
     /// See [`InternalAlgorithm::Bls12381G1Schnorr`] — BBS key binding,
     /// COSE -65609. Only the `fido2` plugin can serve this, and only on
     /// YubiKey 5.8 alpha firmware.
@@ -55,6 +63,8 @@ impl From<FfiAlgorithm> for InternalAlgorithm {
             FfiAlgorithm::ES256 => InternalAlgorithm::ES256,
             FfiAlgorithm::ES384 => InternalAlgorithm::ES384,
             FfiAlgorithm::EdDSA => InternalAlgorithm::EdDSA,
+            FfiAlgorithm::Ed25519 => InternalAlgorithm::Ed25519,
+            FfiAlgorithm::Ed448 => InternalAlgorithm::Ed448,
             FfiAlgorithm::Bls12381G1Schnorr => InternalAlgorithm::Bls12381G1Schnorr,
         }
     }
@@ -66,7 +76,37 @@ impl From<InternalAlgorithm> for FfiAlgorithm {
             InternalAlgorithm::ES256 => FfiAlgorithm::ES256,
             InternalAlgorithm::ES384 => FfiAlgorithm::ES384,
             InternalAlgorithm::EdDSA => FfiAlgorithm::EdDSA,
+            InternalAlgorithm::Ed25519 => FfiAlgorithm::Ed25519,
+            InternalAlgorithm::Ed448 => FfiAlgorithm::Ed448,
             InternalAlgorithm::Bls12381G1Schnorr => FfiAlgorithm::Bls12381G1Schnorr,
+        }
+    }
+}
+
+/// The JWK/COSE key *form* of a public key — see
+/// [`crate::types::KeyForm`]. This is the vocabulary plugins report
+/// (see `supported_key_forms` on [`FfiWscdManager`]) so a host SDK can
+/// order plugins — hardware first, software fallback — before
+/// generating, instead of discovering refusals by trial.
+#[derive(uniffi::Enum, Clone, Debug, PartialEq, Eq)]
+pub enum FfiKeyForm {
+    /// Two-coordinate EC point — JWK `kty` `EC` (RFC 7518 §6.2),
+    /// COSE_Key kty 2 (RFC 9053 §7.1).
+    Ec2,
+    /// Octet key pair — JWK `kty` `OKP` (`crv`, `x`; RFC 8037 §2),
+    /// COSE_Key kty 1 (RFC 9053 §7.2).
+    Okp,
+    /// Algorithm key pair — JWK `kty` `AKP` (`alg`, `pub` REQUIRED;
+    /// RFC 9964 §3), COSE_Key kty 7 with `pub` at label -1.
+    Akp,
+}
+
+impl From<crate::types::KeyForm> for FfiKeyForm {
+    fn from(f: crate::types::KeyForm) -> Self {
+        match f {
+            crate::types::KeyForm::Ec2 => FfiKeyForm::Ec2,
+            crate::types::KeyForm::Okp => FfiKeyForm::Okp,
+            crate::types::KeyForm::Akp => FfiKeyForm::Akp,
         }
     }
 }
@@ -471,7 +511,7 @@ impl From<InternalKeyInfo> for FfiKeyInfo {
     }
 }
 
-#[derive(uniffi::Record, Clone)]
+#[derive(uniffi::Record, Clone, Debug)]
 pub struct FfiGeneratedKey {
     pub kid: String,
     pub public_key_jwk: String,
@@ -914,11 +954,68 @@ pub trait FfiCtap2Transport: Send + Sync {
     fn ctap2_send_command(&self, command: Vec<u8>) -> Result<Vec<u8>, FfiWscdError>;
 }
 
+/// A public key in whichever of the three key forms it takes — the FFI
+/// counterpart of [`crate::preview_sign_protocol::CosePublicKey`] and the
+/// same three forms [`FfiKeyForm`] names.
+///
+/// **Design: a tagged enum of the key forms, not serialized JWK bytes.**
+/// The alternative — a single `String`/bytes carrying a serialized JWK —
+/// would make every host SDK parse JSON a second time to learn which
+/// members the key even has, and would let a malformed JWK cross the
+/// boundary only to fail (or worse, be mis-read) later. The tagged enum
+/// is a typed pattern match in Kotlin (sealed class) and Swift (enum
+/// with associated values), cannot name a form it doesn't have, and its
+/// variant fields ARE the JWK/COSE members under their registered names
+/// (`crv`, `x`, `y`, `alg`, `pub`), so a host that wants the JWK rebuilds
+/// it without any mapping table. One type then carries every key form
+/// this crate's algorithm vocabulary names — EC2 today, OKP for
+/// Ed25519/Ed448 (RFC 8037 §2, §3.1), AKP for the ML-DSA parameter sets
+/// (RFC 9964 §3) — instead of growing a new record per form the way the
+/// old x/y-only [`FfiEcPublicKey`] (replaced by this type,
+/// siros-wscd-manager#176) would have.
 #[cfg(feature = "plugin-fido2")]
-#[derive(uniffi::Record, Clone)]
-pub struct FfiEcPublicKey {
-    pub x: Vec<u8>,
-    pub y: Vec<u8>,
+#[derive(uniffi::Enum, Clone, Debug)]
+pub enum FfiPublicKey {
+    /// A two-coordinate EC point — COSE_Key kty 2 (RFC 9053 §7.1), JWK
+    /// `kty` `EC`. `crv` is the JWK curve name (`"P-256"`, `"P-384"`,
+    /// `"BLS12381G1"`).
+    Ec2 { crv: String, x: Vec<u8>, y: Vec<u8> },
+    /// An octet key pair — COSE_Key kty 1 (RFC 9053 §7.2), JWK `kty`
+    /// `OKP` (RFC 8037 §2: the curve is a REQUIRED member — an Ed448 key
+    /// is `crv` `"Ed448"`, never a bare `x`). `x` is the public key
+    /// octet string.
+    Okp { crv: String, x: Vec<u8> },
+    /// An algorithm key pair — COSE_Key kty 7, JWK `kty` `AKP` (RFC 9964
+    /// §3). `alg` is the JOSE algorithm name (`"ML-DSA-44"`, `"ML-DSA-65"`,
+    /// `"ML-DSA-87"`; RFC 9964 §8.1.1) and `pub` the raw public key
+    /// bytes — the two must travel together because `pub`'s meaning is
+    /// fixed only by `alg` (RFC 9964 §7.4).
+    Akp { alg: String, r#pub: Vec<u8> },
+}
+
+#[cfg(feature = "plugin-fido2")]
+impl From<crate::preview_sign_protocol::CosePublicKey> for FfiPublicKey {
+    fn from(k: crate::preview_sign_protocol::CosePublicKey) -> Self {
+        match k {
+            crate::preview_sign_protocol::CosePublicKey::Ec2 { crv, x, y } => {
+                FfiPublicKey::Ec2 { crv, x, y }
+            }
+            crate::preview_sign_protocol::CosePublicKey::Okp { crv, x } => {
+                FfiPublicKey::Okp { crv, x }
+            }
+            crate::preview_sign_protocol::CosePublicKey::Akp { alg, pub_bytes } => {
+                FfiPublicKey::Akp {
+                    alg,
+                    // The JWK/COSE member is named `pub`; the internal
+                    // type spells it `pub_bytes` because `pub` is a Rust
+                    // keyword and only this boundary needs the JWK name
+                    // (as the raw-ident `r#pub`, which UniFFI unraws to
+                    // `pub` for Kotlin/Swift).
+                    r#pub: pub_bytes,
+                }
+            }
+        }
+    }
 }
 
 /// Host-provided access to Apple's Secure Enclave for the `apple-se` plugin.
@@ -954,14 +1051,16 @@ pub fn wscd_manager_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-/// Decode an EC2 COSE_Key (kty=2) into its (x, y) coordinates. Exposed to
-/// native SDKs so a [`FfiCtap2Transport`] implementation can reuse this
-/// crate's COSE parsing instead of shipping its own.
+/// Decode a COSE_Key into a [`FfiPublicKey`], whichever key form it
+/// names — EC2 (kty 2), OKP (kty 1) or AKP (kty 7). Exposed to native
+/// SDKs so a [`FfiCtap2Transport`] implementation (or any host that
+/// just held a COSE_Key) can reuse this crate's COSE parsing instead of
+/// shipping its own; a `kty`, `crv` or `alg` this crate cannot name is
+/// refused, never decoded as a different form.
 #[cfg(feature = "plugin-fido2")]
 #[uniffi::export]
-pub fn decode_cose_ec2_public_key(cose_bytes: Vec<u8>) -> Result<FfiEcPublicKey, FfiWscdError> {
-    let (x, y) = crate::preview_sign_protocol::decode_cose_ec2_public_key(&cose_bytes)?;
-    Ok(FfiEcPublicKey { x, y })
+pub fn decode_cose_public_key(cose_bytes: Vec<u8>) -> Result<FfiPublicKey, FfiWscdError> {
+    Ok(crate::preview_sign_protocol::decode_cose_public_key(&cose_bytes)?.into())
 }
 
 /// Extract the previewSign signature (extension output key `6`) from a
@@ -1344,6 +1443,24 @@ impl FfiWscdManager {
             self.rt
                 .block_on(mgr.generate_key(algorithm.into(), &auth_bridge, &progress_bridge))?;
         Ok(result.into())
+    }
+
+    /// Which key forms the named registered plugin can generate and hold —
+    /// the plugin's own side-effect-free report, for a host SDK's
+    /// selection policy (hardware first, software fallback) to order
+    /// candidates BEFORE generating, instead of discovering a plugin's
+    /// refusal by trial. The form is coarser than the algorithm: a
+    /// plugin listing [`FfiKeyForm::Okp`] may still refuse a particular
+    /// OKP algorithm (`Ed448` has no implementation in this crate), so
+    /// this narrows candidates, it does not replace each algorithm's own
+    /// `Unsupported` refusal.
+    pub fn supported_key_forms(&self, plugin_id: String) -> Result<Vec<FfiKeyForm>, FfiWscdError> {
+        let mgr = self.lock_inner();
+        Ok(mgr
+            .supported_key_forms(&plugin_id)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     /// Generate a key with a SPECIFIC registered plugin, bypassing the
@@ -2275,6 +2392,188 @@ mod ffi_boundary_tests {
         assert_eq!(algorithms(&restored), expected);
     }
 
+    /// The fully-specified `Ed25519` crosses the boundary as its own
+    /// algorithm — an OKP JWK, a signature that verifies under the
+    /// exported key, `list_keys` naming `Ed25519`, the name surviving a
+    /// container round trip — while `Ed448`, which has no
+    /// implementation, is refused with `Unsupported` across the boundary
+    /// rather than made as an Ed25519 key.
+    #[test]
+    fn ed25519_keys_cross_the_boundary_and_ed448_is_refused() {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        use ed25519_dalek::Verifier;
+
+        let manager = FfiWscdManager::new(FfiWscdConfig {
+            default_plugin: "softkey".to_string(),
+            softkey_keys_file: String::new(),
+        });
+        manager.register_softkey_plugin().unwrap();
+
+        let (auth, progress) = callbacks();
+        let ed25519 = manager
+            .generate_key(FfiAlgorithm::Ed25519, auth, progress)
+            .unwrap();
+
+        let jwk: serde_json::Value = serde_json::from_str(&ed25519.public_key_jwk).unwrap();
+        assert_eq!(jwk["kty"], "OKP");
+        assert_eq!(jwk["crv"], "Ed25519");
+        let x = Base64UrlUnpadded::decode_vec(jwk["x"].as_str().unwrap()).unwrap();
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(
+            &x.try_into().expect("an Ed25519 public key is 32 bytes"),
+        )
+        .unwrap();
+
+        let (auth, progress) = callbacks();
+        let signature = manager
+            .sign(
+                ed25519.kid.clone(),
+                b"payload".to_vec(),
+                FfiAlgorithm::Ed25519,
+                auth,
+                progress,
+            )
+            .unwrap();
+        assert_eq!(signature.data.len(), 64);
+        vk.verify(
+            b"payload",
+            &ed25519_dalek::Signature::from_slice(&signature.data).unwrap(),
+        )
+        .expect("the Ed25519 signature must verify under the exported OKP key");
+
+        let names = |m: &FfiWscdManager| {
+            m.list_keys()
+                .unwrap()
+                .into_iter()
+                .map(|k| match k.algorithm {
+                    FfiAlgorithm::Ed25519 => "Ed25519",
+                    FfiAlgorithm::Ed448 => "Ed448",
+                    FfiAlgorithm::EdDSA => "EdDSA",
+                    _ => "other",
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&manager), vec!["Ed25519"]);
+
+        let restored = FfiWscdManager::new(FfiWscdConfig {
+            default_plugin: "softkey".to_string(),
+            softkey_keys_file: String::new(),
+        });
+        restored
+            .import_softkey_container(manager.export_softkey_container().unwrap())
+            .unwrap();
+        assert_eq!(names(&restored), vec!["Ed25519"]);
+
+        let (auth, progress) = callbacks();
+        let err = manager
+            .generate_key(FfiAlgorithm::Ed448, auth, progress)
+            .expect_err("no plugin can make an Ed448 key");
+        assert!(
+            matches!(err, FfiWscdError::Unsupported { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// `supported_key_forms` reaches the host per plugin id — the report
+    /// a host SDK's selection policy orders candidates by — and an
+    /// unregistered id is the host-visible `NoPlugin`, not a default.
+    #[test]
+    fn supported_key_forms_reach_the_host_per_plugin() {
+        let manager = FfiWscdManager::new(FfiWscdConfig {
+            default_plugin: "softkey".to_string(),
+            softkey_keys_file: String::new(),
+        });
+        manager.register_softkey_plugin().unwrap();
+
+        assert_eq!(
+            manager.supported_key_forms("softkey".to_string()).unwrap(),
+            vec![FfiKeyForm::Ec2, FfiKeyForm::Okp]
+        );
+
+        let err = manager
+            .supported_key_forms("no-such-plugin".to_string())
+            .expect_err("an unregistered plugin id must not resolve");
+        assert!(matches!(err, FfiWscdError::NoPlugin { .. }), "got {err:?}");
+    }
+
+    /// `decode_cose_public_key` carries every key form across the
+    /// boundary as the tagged [`FfiPublicKey`] — including the AKP
+    /// variant's `pub` member (a Rust keyword, carried as the raw ident
+    /// `r#pub` so Kotlin/Swift see the JWK/COSE member name) — and
+    /// refuses a COSE_Key naming something this crate cannot.
+    #[cfg(feature = "plugin-fido2")]
+    #[test]
+    fn decode_cose_public_key_carries_every_key_form() {
+        use ciborium::Value;
+
+        fn cose(entries: Vec<(i64, Value)>) -> Vec<u8> {
+            let value = Value::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (Value::Integer(k.into()), v))
+                    .collect(),
+            );
+            let mut buf = Vec::new();
+            ciborium::ser::into_writer(&value, &mut buf).unwrap();
+            buf
+        }
+
+        // OKP Ed448: crv 7 (RFC 8037 §3.1 — the curve this issue's Ed448
+        // algorithm uses), one 57-octet x.
+        let ed448 = decode_cose_public_key(cose(vec![
+            (1, Value::Integer(1.into())),
+            (-1, Value::Integer(7.into())),
+            (-2, Value::Bytes(vec![9u8; 57])),
+        ]))
+        .unwrap();
+        match &ed448 {
+            FfiPublicKey::Okp { crv, x } => {
+                assert_eq!(crv, "Ed448");
+                assert_eq!(x, &vec![9u8; 57]);
+            }
+            other => panic!("Ed448 decoded as {other:?}"),
+        }
+
+        // EC2 P-256, with its curve named (the old x/y-only shape could
+        // not even say which curve the point was on).
+        let p256 = decode_cose_public_key(cose(vec![
+            (1, Value::Integer(2.into())),
+            (-1, Value::Integer(1.into())),
+            (-2, Value::Bytes(vec![1u8; 32])),
+            (-3, Value::Bytes(vec![2u8; 32])),
+        ]))
+        .unwrap();
+        match &p256 {
+            FfiPublicKey::Ec2 { crv, x, y } => {
+                assert_eq!(crv, "P-256");
+                assert_eq!(x, &vec![1u8; 32]);
+                assert_eq!(y, &vec![2u8; 32]);
+            }
+            other => panic!("P-256 decoded as {other:?}"),
+        }
+
+        // AKP: ML-DSA-65 (COSE alg -49, RFC 9964 §8.1.1), pub at -1.
+        let akp = decode_cose_public_key(cose(vec![
+            (1, Value::Integer(7.into())),
+            (3, Value::Integer((-49).into())),
+            (-1, Value::Bytes(vec![4u8; 42])),
+        ]))
+        .unwrap();
+        match &akp {
+            FfiPublicKey::Akp { alg, r#pub } => {
+                assert_eq!(alg, "ML-DSA-65");
+                assert_eq!(r#pub, &vec![4u8; 42]);
+            }
+            other => panic!("ML-DSA-65 decoded as {other:?}"),
+        }
+
+        // An AKP key with no `alg` (REQUIRED, RFC 9964 §3) never crosses.
+        assert!(decode_cose_public_key(cose(vec![
+            (1, Value::Integer(7.into())),
+            (-1, Value::Bytes(vec![4u8; 42])),
+        ]))
+        .is_err());
+    }
+
     /// Every internal error must reach the host as the matching FFI variant.
     ///
     /// This is the only place the mapping exists, and hosts branch on it:
@@ -3072,6 +3371,9 @@ mod describe_authenticator_tests {
         fn auth_method(&self) -> crate::types::AuthMethod {
             crate::types::AuthMethod::Opaque
         }
+        fn supported_key_forms(&self) -> Vec<crate::types::KeyForm> {
+            vec![crate::types::KeyForm::Ec2]
+        }
         async fn generate_key(
             &self,
             _: crate::types::Algorithm,
@@ -3135,6 +3437,9 @@ mod describe_authenticator_tests {
         }
         fn auth_method(&self) -> crate::types::AuthMethod {
             crate::types::AuthMethod::None
+        }
+        fn supported_key_forms(&self) -> Vec<crate::types::KeyForm> {
+            vec![crate::types::KeyForm::Ec2]
         }
         async fn generate_key(
             &self,

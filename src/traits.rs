@@ -6,7 +6,7 @@ use crate::error::Result;
 use crate::factors::{AuthFactors, FactorCapability, SignOptions, SignOutcome};
 use crate::types::{
     ActivateLifecycleRequest, ActivationOutcome, Algorithm, AttestationChain, AuthMethod,
-    DestroyLifecycleRequest, DestructionOutcome, FactorKind, GeneratedKey, KeyId, KeyInfo,
+    DestroyLifecycleRequest, DestructionOutcome, FactorKind, GeneratedKey, KeyForm, KeyId, KeyInfo,
     LifecycleState, LifecycleStatus, MigrationResult, RegisterLifecycleRequest,
     RegistrationOutcome, RotateLifecycleRequest, RotationOutcome, SecurityProperties, Signature,
 };
@@ -49,6 +49,29 @@ pub trait WscdPlugin: Send + Sync + AsAny {
 
     /// Which authentication method this plugin needs before operations.
     fn auth_method(&self) -> AuthMethod;
+
+    /// Which key forms ([`KeyForm`]) this plugin can generate and hold.
+    ///
+    /// A side-effect-free capability report: it touches no hardware,
+    /// prompts nothing, and cannot fail. A caller that orders plugins —
+    /// hardware first, software fallback, as
+    /// [`crate::manager::WscdManager::generate_key_for_level`]'s
+    /// candidate list does for certification levels — asks each plugin
+    /// this BEFORE generating, so a plugin that cannot possibly hold the
+    /// requested form is never even tried (a hardware refusal that never
+    /// reaches the authenticator), instead of being discovered by
+    /// generating and catching
+    /// [`crate::error::WscdError::Unsupported`].
+    ///
+    /// **The report must agree with [`Self::generate_key`]**: a plugin
+    /// that makes a key of an algorithm must list that algorithm's form
+    /// ([`Algorithm::key_form`]), and a plugin must never make a key of
+    /// a form it does not list. The form is coarser than the algorithm —
+    /// a plugin may list a form and still refuse a particular algorithm
+    /// of it (softkey lists [`KeyForm::Okp`] but refuses `Ed448`, which
+    /// has no implementation here) — so the report narrows candidates,
+    /// it does not replace each algorithm's own refusal.
+    fn supported_key_forms(&self) -> Vec<KeyForm>;
 
     /// Generate a new key pair.
     ///

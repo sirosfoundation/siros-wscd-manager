@@ -15,7 +15,7 @@ use crate::traits::WscdPlugin;
 use crate::types::{
     ActivateLifecycleRequest, ActivationOutcome, Algorithm, AttestationChain, AttestationFormat,
     AuthMethod, CertificationLevel, DestroyLifecycleRequest, DestructionOutcome, FactorKind,
-    GeneratedKey as WscdGeneratedKey, KeyId, KeyInfo, KeyStorageType, LifecycleState,
+    GeneratedKey as WscdGeneratedKey, KeyForm, KeyId, KeyInfo, KeyStorageType, LifecycleState,
     OperationProgress, RegisterLifecycleRequest, RegistrationOutcome, RotateLifecycleRequest,
     RotationOutcome, SecurityProperties, Signature,
 };
@@ -223,9 +223,10 @@ fn coordinate_len(algorithm: Algorithm) -> Option<usize> {
     match algorithm {
         Algorithm::ES256 => Some(P256_COORDINATE_LEN),
         Algorithm::Bls12381G1Schnorr => Some(preview_sign_protocol::BLS12381_G1_COORDINATE_LEN),
-        // previewSign makes neither (see `generate_key`), so a record that
-        // names one did not come from this plugin.
-        Algorithm::ES384 | Algorithm::EdDSA => None,
+        // previewSign makes none of these (see `generate_key`) — an
+        // Edwards-curve key is a single `x` octet string, not an (x, y)
+        // pair, so a record naming one did not come from this plugin.
+        Algorithm::ES384 | Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 => None,
     }
 }
 
@@ -592,6 +593,13 @@ impl WscdPlugin for Fido2SignPlugin {
         AuthMethod::None
     }
 
+    fn supported_key_forms(&self) -> Vec<KeyForm> {
+        // previewSign's generateKey makes ARKG-P256 (ES256) and
+        // BLS12-381 G1 keys — both EC2-form. No OKP: no Edwards-curve
+        // authenticator exists for this extension, and no AKP either.
+        vec![KeyForm::Ec2]
+    }
+
     async fn generate_key(
         &self,
         algorithm: Algorithm,
@@ -600,11 +608,13 @@ impl WscdPlugin for Fido2SignPlugin {
     ) -> Result<WscdGeneratedKey> {
         // previewSign makes ARKG-P256 (ES256) and BLS12-381 G1 keys only.
         // Anything else is refused here: before this check an ES384 request
-        // silently produced an ARKG-P256 key.
+        // silently produced an ARKG-P256 key. The fully-specified Edwards
+        // names are refused exactly like the legacy `EdDSA` — no
+        // authenticator this plugin talks to makes OKP-form keys.
         let bbs_keybind = match algorithm {
             Algorithm::ES256 => false,
             Algorithm::Bls12381G1Schnorr => true,
-            Algorithm::ES384 | Algorithm::EdDSA => {
+            Algorithm::ES384 | Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 => {
                 return Err(WscdError::Unsupported {
                     plugin: self.id().to_string(),
                     op: format!("generate_key({algorithm})"),
@@ -1139,6 +1149,8 @@ mod state_persistence_tests {
             (Algorithm::ES256, 48),
             (Algorithm::Bls12381G1Schnorr, 32),
             (Algorithm::EdDSA, 32),
+            (Algorithm::Ed25519, 32),
+            (Algorithm::Ed448, 57),
             // A P-384 key has 48-octet coordinates like a BLS key; this
             // plugin never makes one, so it is refused, not read as BLS.
             (Algorithm::ES384, 48),
@@ -1496,7 +1508,12 @@ mod state_persistence_tests {
     async fn lifecycle_refuses_algorithms_previewsign_cannot_make() {
         let bytes = serde_json::to_vec(&sample_exported_state()).unwrap();
         let plugin = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
-        for algorithm in [Algorithm::ES384, Algorithm::EdDSA] {
+        for algorithm in [
+            Algorithm::ES384,
+            Algorithm::EdDSA,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
+        ] {
             let err = plugin
                 .register_lifecycle(
                     &RegisterLifecycleRequest {

@@ -2,6 +2,8 @@
 ///
 /// Covers gaps not addressed in tests/integration.rs:
 ///   - EdDSA (Ed25519) key generation and signing
+///   - the fully-specified Ed25519 name, generate/sign/verify + the
+///     Ed448 refusal on both generation and container load
 ///   - export_public_key JWK fields (EC and OKP)
 ///   - container-based import roundtrip
 ///   - attestation_chain returns None for software keys
@@ -78,6 +80,101 @@ mod tests {
             64,
             "Ed25519 signature must be exactly 64 bytes"
         );
+    }
+
+    /// `Ed25519` — the fully-specified name (RFC 8037 §3.1, wmp-core
+    /// §5.4a) for what the legacy `EdDSA` has always meant here — must
+    /// behave identically: generate, produce a JWK with `kty` `OKP` /
+    /// `crv` `Ed25519`, sign, and verify under the exported public key.
+    /// Distinct from `Ed448`, which softkey refuses (no implementation).
+    #[tokio::test]
+    async fn softkey_ed25519_generate_sign_and_verify() {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+
+        let plugin = SoftkeyPlugin::new();
+        let auth = StubAuth;
+        let progress = NoopProgress;
+
+        let key = plugin
+            .generate_key(Algorithm::Ed25519, &auth, &progress)
+            .await
+            .expect("Ed25519 key generation");
+        assert_eq!(key.public_key_jwk["kty"], "OKP");
+        assert_eq!(key.public_key_jwk["crv"], "Ed25519");
+
+        let sig = plugin
+            .sign(
+                &key.kid,
+                b"hello ed25519",
+                Algorithm::Ed25519,
+                &auth,
+                &progress,
+            )
+            .await
+            .expect("Ed25519 sign");
+        assert_eq!(
+            sig.0.len(),
+            64,
+            "Ed25519 signature must be exactly 64 bytes"
+        );
+
+        // Verify under the exported public key: the kid is the RFC 7638
+        // thumbprint of that JWK, so this also proves the recorded key
+        // and the signing key are the same key.
+        let jwk = plugin
+            .export_public_key(&key.kid)
+            .await
+            .expect("export_public_key");
+        let x = Base64UrlUnpadded::decode_vec(jwk["x"].as_str().expect("x is a string"))
+            .expect("x decodes");
+        let verifying = ed25519_dalek::VerifyingKey::from_bytes(
+            &x.try_into().expect("an Ed25519 public key is 32 bytes"),
+        )
+        .expect("a valid Ed25519 public key");
+        use ed25519_dalek::Verifier;
+        let signature =
+            ed25519_dalek::Signature::from_slice(&sig.0).expect("a 64-byte Ed25519 signature");
+        verifying
+            .verify(b"hello ed25519", &signature)
+            .expect("the signature must verify under the exported key");
+
+        // The same key must be recorded under the name it was asked for.
+        let keys = plugin.list_keys().await.expect("list_keys");
+        assert_eq!(
+            keys.iter()
+                .find(|k| k.kid == key.kid)
+                .expect("the generated key is listed")
+                .algorithm,
+            Algorithm::Ed25519
+        );
+
+        // And Ed448 — the OTHER fully-specified Edwards name — is
+        // refused, never silently made as this Ed25519 key: on generation
+        // AND on load, so a container naming it fails rather than loading
+        // its `d` bytes as an Ed25519 key.
+        let err = plugin
+            .generate_key(Algorithm::Ed448, &auth, &progress)
+            .await
+            .expect_err("softkey has no Ed448 implementation");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+
+        let container: serde_json::Value =
+            serde_json::from_slice(&plugin.export_container().unwrap()).unwrap();
+        let mut ed448_named = container["keys"][0].clone();
+        ed448_named["algorithm"] = "Ed448".into();
+        let ed448_named =
+            serde_json::to_vec(&serde_json::json!({ "keys": [ed448_named] })).unwrap();
+        // A container naming Ed448 imports (record loading is lazy) but
+        // the key must be UNUSABLE: loading it for a sign dispatches on
+        // the record's own algorithm name and refuses with Unsupported,
+        // never reading the `d` bytes as an Ed25519 key.
+        let restored = SoftkeyPlugin::from_container(&ed448_named).unwrap();
+        let kid = restored.key_ids()[0].clone();
+        let err = restored
+            .sign(&kid, b"x", Algorithm::Ed448, &auth, &progress)
+            .await
+            .expect_err("an Ed448-named record must be unusable");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
     }
 
     // ─── export_public_key — P-256 ───────────────────────────────────────────

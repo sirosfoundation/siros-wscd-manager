@@ -17,8 +17,8 @@ use crate::types::{
     RegisterLifecycleRequest, RegistrationOutcome, RotateLifecycleRequest, RotationOutcome,
 };
 use crate::types::{
-    Algorithm, AttestationChain, AuthMethod, CertificationLevel, FactorKind, GeneratedKey, KeyId,
-    KeyInfo, KeyStorageType, LifecycleState, MigrationResult, OperationProgress,
+    Algorithm, AttestationChain, AuthMethod, CertificationLevel, FactorKind, GeneratedKey, KeyForm,
+    KeyId, KeyInfo, KeyStorageType, LifecycleState, MigrationResult, OperationProgress,
     SecurityProperties, Signature,
 };
 
@@ -110,10 +110,10 @@ struct SoftkeyState {
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredKey {
     kid: String,
-    /// Serialized by name (`"ES256"`, `"ES384"`, `"EdDSA"`), the same
-    /// strings containers have always held, so older containers load
-    /// unchanged. A name this build does not know fails the load rather
-    /// than being read as some other algorithm.
+    /// Serialized by name (`"ES256"`, `"ES384"`, `"EdDSA"`, `"Ed25519"`,
+    /// `"Ed448"`), the same strings containers have always held, so older
+    /// containers load unchanged. A name this build does not know fails
+    /// the load rather than being read as some other algorithm.
     algorithm: Algorithm,
     /// Private key, base64url-encoded, in the algorithm's own encoding
     /// (see [`SoftSigningKey`]).
@@ -139,13 +139,18 @@ impl SoftSigningKey {
         match algorithm {
             Algorithm::ES256 => Some(Self::P256(p256::ecdsa::SigningKey::generate())),
             Algorithm::ES384 => Some(Self::P384(p384::ecdsa::SigningKey::generate())),
-            Algorithm::EdDSA => Some(Self::Ed25519(Ed25519SigningKey::generate(
-                &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng),
-            ))),
+            // `Ed25519` is the fully-specified name (RFC 8037 §3.1) for
+            // what the legacy `EdDSA` has always meant here; both make
+            // the same key. Ed448 is a DIFFERENT curve (RFC 8032) with no
+            // implementation in this crate: refused (`None`), never made
+            // as an Ed25519 key.
+            Algorithm::EdDSA | Algorithm::Ed25519 => Some(Self::Ed25519(
+                Ed25519SigningKey::generate(&mut rand::rand_core::UnwrapErr(rand::rngs::SysRng)),
+            )),
             // A BBS key binding key must live on BLS12-381 G1; there is no
             // software implementation here, and a key on another curve
             // would produce a credential that cannot be presented.
-            Algorithm::Bls12381G1Schnorr => None,
+            Algorithm::Bls12381G1Schnorr | Algorithm::Ed448 => None,
         }
     }
 
@@ -162,11 +167,11 @@ impl SoftSigningKey {
             Algorithm::ES384 => p384::SecretKey::from_slice(&d)
                 .map(|k| Self::P384(k.into()))
                 .map_err(|e| invalid(&e)),
-            Algorithm::EdDSA => {
+            Algorithm::EdDSA | Algorithm::Ed25519 => {
                 let bytes: [u8; 32] = d.try_into().map_err(|_| invalid(&"expected 32 octets"))?;
                 Ok(Self::Ed25519(Ed25519SigningKey::from_bytes(&bytes)))
             }
-            Algorithm::Bls12381G1Schnorr => Err(WscdError::Unsupported {
+            Algorithm::Bls12381G1Schnorr | Algorithm::Ed448 => Err(WscdError::Unsupported {
                 plugin: "softkey".to_string(),
                 op: format!("load a {} key", stored.algorithm),
             }),
@@ -404,6 +409,12 @@ impl WscdPlugin for SoftkeyPlugin {
 
     fn auth_method(&self) -> AuthMethod {
         AuthMethod::None
+    }
+
+    fn supported_key_forms(&self) -> Vec<KeyForm> {
+        // ES256/ES384 (and a future software BLS key, if ever) are EC2;
+        // EdDSA/Ed25519 is OKP. No AKP: no ML-DSA implementation here.
+        vec![KeyForm::Ec2, KeyForm::Okp]
     }
 
     async fn generate_key(
@@ -844,7 +855,7 @@ mod container_persistence_tests {
     #[tokio::test]
     async fn kid_is_the_thumbprint_of_the_public_jwk() {
         let plugin = SoftkeyPlugin::new();
-        for alg in [Algorithm::ES256, Algorithm::EdDSA] {
+        for alg in [Algorithm::ES256, Algorithm::EdDSA, Algorithm::Ed25519] {
             let generated = plugin
                 .generate_key(alg, &UnusedAuth, &NoopProgress)
                 .await
