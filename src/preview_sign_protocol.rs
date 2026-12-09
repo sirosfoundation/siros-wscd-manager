@@ -1002,7 +1002,9 @@ fn parse_attested_credential_data(auth_data: &[u8]) -> Result<(Vec<u8>, Vec<u8>,
 /// Read the previewSign extension's signed output (`{3: algorithm}`) from
 /// `authData`'s own extensions map, present when the ED flag (`0x80`) is
 /// set. Returns `None` if absent - callers fall back to the COSE key's
-/// own `alg` label.
+/// own `alg` label, and refuse the credential if that is absent too (the
+/// algorithm is data, never a default; see
+/// [`parse_make_credential_response`]).
 fn extract_signed_previewsign_algorithm(auth_data: &[u8]) -> Option<i64> {
     if auth_data.len() <= 37 {
         return None;
@@ -1101,9 +1103,27 @@ pub fn parse_make_credential_response(response: &[u8]) -> Result<MakeCredentialR
     // (plugins/fido2_sign.rs's generate_key) knows how to tell those
     // apart and decode each correctly, so no shape validation happens here.
 
+    // The algorithm is data, never a default. Draft v4 §10.2.1's
+    // "Authenticator extension processing (registration)" MUST state it
+    // in the signed `authData.extensions["previewSign"]` output (CBOR
+    // key `alg`, alias 3), and the generated key's inner COSE_Key MAY
+    // repeat it (RFC 9052 §7.1's alg is optional there). When neither
+    // states it, refuse rather than assume ES256: this value is recorded
+    // verbatim into the stored key record
+    // (plugins/fido2_sign.rs's `store_generated_key`), so a default
+    // would silently misrecord every other algorithm's key as ES256 -
+    // the exact silent-failure mode siros-wallet-core #270 rules out.
     let algorithm = extract_signed_previewsign_algorithm(auth_data)
         .or(algorithm_from_cose)
-        .unwrap_or(-7);
+        .ok_or_else(|| {
+            WscdError::Crypto(
+                "previewSign generated key states no COSE algorithm - neither the \
+                 signed previewSign extension output (authData key 3) nor the \
+                 generated key's COSE_Key alg label (3) carries one; refusing to \
+                 assume a default"
+                    .into(),
+            )
+        })?;
 
     Ok(MakeCredentialResult {
         credential_id,
@@ -1317,17 +1337,27 @@ mod tests {
         );
     }
 
-    fn cose_ec2_key(x: &[u8], y: &[u8]) -> Vec<u8> {
-        let value = Value::Map(vec![
-            (Value::Integer(1.into()), Value::Integer(2.into())), // kty: EC2
-            (Value::Integer(3.into()), Value::Integer((-7).into())), // alg: ES256
+    fn cose_ec2_key_with_alg(x: &[u8], y: &[u8], alg: Option<i64>) -> Vec<u8> {
+        // CTAP2 canonical map-key order: 1, 3, -1, -2, -3 (shortest
+        // encoded form first, then bytewise).
+        let mut entries = vec![(Value::Integer(1.into()), Value::Integer(2.into()))]; // kty: EC2
+        if let Some(alg) = alg {
+            // alg - optional in a COSE_Key (RFC 9052 §7.1)
+            entries.push((Value::Integer(3.into()), Value::Integer(alg.into())));
+        }
+        entries.extend(vec![
             (Value::Integer((-1).into()), Value::Integer(1.into())), // crv: P-256
             (Value::Integer((-2).into()), Value::Bytes(x.to_vec())),
             (Value::Integer((-3).into()), Value::Bytes(y.to_vec())),
         ]);
+        let value = Value::Map(entries);
         let mut buf = Vec::new();
         ciborium::ser::into_writer(&value, &mut buf).unwrap();
         buf
+    }
+
+    fn cose_ec2_key(x: &[u8], y: &[u8]) -> Vec<u8> {
+        cose_ec2_key_with_alg(x, y, Some(-7)) // alg: ES256
     }
 
     #[test]
@@ -1762,6 +1792,111 @@ mod tests {
         assert_eq!(result.credential_id, b"credential-id-2");
         assert_eq!(result.generated_key.key_handle, b"key-handle-2");
         assert_eq!(result.generated_key.algorithm, ARKG_P256_ESP256);
+    }
+
+    /// A CTAP2 makeCredential response in the CTAP2.1-spec-correct shape
+    /// (the generated key's attestation object inside
+    /// `unsignedExtensionOutputs`, response key 6), with direct control
+    /// over the only two places a generated key can state its algorithm:
+    /// the OUTER authData's signed previewSign output (`alg`, CBOR key 3)
+    /// and the generated key's own COSE_Key `alg` label. `None` means that
+    /// source states no algorithm at all.
+    fn generated_key_response(signed_alg: Option<i64>, cose_alg: Option<i64>) -> Vec<u8> {
+        let generated_cose = cose_ec2_key_with_alg(&[1u8; 32], &[2u8; 32], cose_alg);
+        let generated_auth_data =
+            synthetic_attested_auth_data(b"key-handle-alg", &generated_cose, None);
+        let inner_att_obj = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Text("none".into())),
+            (Value::Integer(2.into()), Value::Bytes(generated_auth_data)),
+            (Value::Integer(3.into()), Value::Map(vec![])),
+        ]);
+        let mut inner_bytes = Vec::new();
+        ciborium::ser::into_writer(&inner_att_obj, &mut inner_bytes).unwrap();
+
+        let signed_extensions = signed_alg.map(|alg| {
+            Value::Map(vec![(
+                Value::Text("previewSign".into()),
+                Value::Map(vec![(int_key(3), int_key(alg))]),
+            )])
+        });
+        // The OUTER credential's own COSE key is discarded by
+        // `parse_make_credential_response` (only the previewSign-generated
+        // key matters), so its alg label must not leak into what the
+        // tests below assert about the generated key's algorithm.
+        let outer_auth_data = synthetic_attested_auth_data(
+            b"credential-id-alg",
+            &cose_ec2_key(&[3u8; 32], &[4u8; 32]),
+            signed_extensions,
+        );
+        let unsigned_extension_outputs = Value::Map(vec![(
+            Value::Text("previewSign".into()),
+            Value::Map(vec![(Value::Integer(7.into()), Value::Bytes(inner_bytes))]),
+        )]);
+        let outer_att_obj = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Text("none".into())),
+            (Value::Integer(2.into()), Value::Bytes(outer_auth_data)),
+            (Value::Integer(3.into()), Value::Map(vec![])),
+            (Value::Integer(6.into()), unsigned_extension_outputs),
+        ]);
+
+        let mut response = vec![0x00u8];
+        ciborium::ser::into_writer(&outer_att_obj, &mut response).unwrap();
+        response
+    }
+
+    /// Neither the signed previewSign extension output nor the generated
+    /// key's COSE_Key states an algorithm. This used to default to ES256
+    /// (`.unwrap_or(-7)`), silently recording, say, an ES384 key as
+    /// ES256 - the algorithm is data, never a default
+    /// (siros-wallet-core #270), so the credential must be refused
+    /// through the normal error path, not defaulted and not panicked on.
+    #[test]
+    fn parse_make_credential_response_refuses_a_key_with_no_stated_algorithm() {
+        let response = generated_key_response(None, None);
+        let err = parse_make_credential_response(&response)
+            .expect_err("a key stating no algorithm must be refused, not defaulted");
+        assert!(
+            matches!(err, WscdError::Crypto(_)),
+            "the refusal must be the module's explicit error path, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("states no COSE algorithm"),
+            "the refusal must name what was checked, got: {err}"
+        );
+    }
+
+    /// Draft v4 §10.2.1: the signed previewSign output's `alg` is the
+    /// authoritative statement of the generated key's algorithm (the
+    /// client extension output's `algorithm` is "a copy of
+    /// `authData.extensions["previewSign"][alg]`"). Stating ES256 there
+    /// records ES256 even when the COSE_Key itself is silent.
+    #[test]
+    fn parse_make_credential_response_records_a_stated_es256_algorithm() {
+        let response = generated_key_response(Some(-7), None);
+        let result = parse_make_credential_response(&response).unwrap();
+        assert_eq!(result.generated_key.key_handle, b"key-handle-alg");
+        assert_eq!(result.generated_key.algorithm, -7);
+    }
+
+    /// v0.15.0 added ES384 holder keys: a generated key stating ES384
+    /// must be recorded as ES384 - exactly the kind of key the old
+    /// `.unwrap_or(-7)` default existed to silently misrecord.
+    #[test]
+    fn parse_make_credential_response_records_a_stated_es384_algorithm() {
+        let response = generated_key_response(Some(-47), None);
+        let result = parse_make_credential_response(&response).unwrap();
+        assert_eq!(result.generated_key.algorithm, -47);
+    }
+
+    /// No signed previewSign `alg` (ED flag clear, no signed output):
+    /// the generated key's own COSE_Key `alg` label - optional per RFC
+    /// 9052 §7.1 - is the only remaining statement, and it is data too:
+    /// stated ES384 records ES384, with no default in sight.
+    #[test]
+    fn parse_make_credential_response_falls_back_to_the_cose_key_alg_label() {
+        let response = generated_key_response(None, Some(-47));
+        let result = parse_make_credential_response(&response).unwrap();
+        assert_eq!(result.generated_key.algorithm, -47);
     }
 
     #[test]
