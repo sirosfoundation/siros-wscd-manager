@@ -223,7 +223,9 @@ fn coordinate_len(algorithm: Algorithm) -> Option<usize> {
     match algorithm {
         Algorithm::ES256 => Some(P256_COORDINATE_LEN),
         Algorithm::Bls12381G1Schnorr => Some(preview_sign_protocol::BLS12381_G1_COORDINATE_LEN),
-        Algorithm::EdDSA => None,
+        // previewSign makes neither (see `generate_key`), so a record that
+        // names one did not come from this plugin.
+        Algorithm::ES384 | Algorithm::EdDSA => None,
     }
 }
 
@@ -561,7 +563,7 @@ impl Fido2SignPlugin {
         let signature = Signature(if key_algorithm.signs_prehashed_input() {
             preview_sign_protocol::validate_bls12381_schnorr_signature(&result.signature)?
         } else {
-            preview_sign_protocol::der_signature_to_raw(&result.signature)?
+            preview_sign_protocol::der_signature_to_raw(&result.signature, key_algorithm)?
         });
         Ok((signature, result.user_verified, result.verified_factor))
     }
@@ -596,15 +598,19 @@ impl WscdPlugin for Fido2SignPlugin {
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<WscdGeneratedKey> {
-        // EdDSA has never been reachable here; naming it explicitly keeps
-        // the match honest now that a third algorithm exists.
-        if matches!(algorithm, Algorithm::EdDSA) {
-            return Err(WscdError::Unsupported {
-                plugin: self.id().to_string(),
-                op: "generate_key(EdDSA)".to_string(),
-            });
-        }
-        let bbs_keybind = matches!(algorithm, Algorithm::Bls12381G1Schnorr);
+        // previewSign makes ARKG-P256 (ES256) and BLS12-381 G1 keys only.
+        // Anything else is refused here: before this check an ES384 request
+        // silently produced an ARKG-P256 key.
+        let bbs_keybind = match algorithm {
+            Algorithm::ES256 => false,
+            Algorithm::Bls12381G1Schnorr => true,
+            Algorithm::ES384 | Algorithm::EdDSA => {
+                return Err(WscdError::Unsupported {
+                    plugin: self.id().to_string(),
+                    op: format!("generate_key({algorithm})"),
+                });
+            }
+        };
         progress
             .on_progress(OperationProgress::Started {
                 operation: "generate_key".to_string(),
@@ -934,7 +940,7 @@ impl WscdPlugin for Fido2SignPlugin {
             });
         }
 
-        let generated = self.generate_key(Algorithm::ES256, auth, progress).await?;
+        let generated = self.generate_key(request.algorithm, auth, progress).await?;
         let now = Self::now_unix();
         let mut lifecycle = self.lock_lifecycle();
         Ok(crate::plugins::register_lifecycle_context(
@@ -973,7 +979,7 @@ impl WscdPlugin for Fido2SignPlugin {
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<RotationOutcome> {
-        let generated = self.generate_key(Algorithm::ES256, auth, progress).await?;
+        let generated = self.generate_key(request.algorithm, auth, progress).await?;
         let now = Self::now_unix();
         let mut lifecycle = self.lock_lifecycle();
         let ctx = crate::plugins::rotate_lifecycle_push_key(
@@ -1133,6 +1139,9 @@ mod state_persistence_tests {
             (Algorithm::ES256, 48),
             (Algorithm::Bls12381G1Schnorr, 32),
             (Algorithm::EdDSA, 32),
+            // A P-384 key has 48-octet coordinates like a BLS key; this
+            // plugin never makes one, so it is refused, not read as BLS.
+            (Algorithm::ES384, 48),
         ] {
             let key = stored_key(algorithm, width, -7);
             let err = load_keys(serde_json::json!([key]))
@@ -1478,6 +1487,47 @@ mod state_persistence_tests {
         // collision.
         manager.bind_keys("fido2", kids.clone()).unwrap();
         assert!(manager.bind_keys("softkey", kids).is_err());
+    }
+
+    /// Lifecycle registration and rotation pass the requested algorithm
+    /// through, so an ES384 context is refused like an ES384 key, without
+    /// touching the authenticator.
+    #[tokio::test]
+    async fn lifecycle_refuses_algorithms_previewsign_cannot_make() {
+        let bytes = serde_json::to_vec(&sample_exported_state()).unwrap();
+        let plugin = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
+        for algorithm in [Algorithm::ES384, Algorithm::EdDSA] {
+            let err = plugin
+                .register_lifecycle(
+                    &RegisterLifecycleRequest {
+                        plugin_id: "fido2".into(),
+                        context_id: "ctx-2".into(),
+                        factor_kind: FactorKind::RawSign,
+                        algorithm,
+                    },
+                    &UnusedAuth,
+                    &crate::callbacks::NoopProgress,
+                )
+                .await
+                .expect_err("previewSign makes ES256 and BLS keys only");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+
+            let err = plugin
+                .rotate_lifecycle(
+                    &RotateLifecycleRequest {
+                        plugin_id: "fido2".into(),
+                        context_id: "ctx-1".into(),
+                        algorithm,
+                    },
+                    &UnusedAuth,
+                    &crate::callbacks::NoopProgress,
+                )
+                .await
+                .expect_err("previewSign makes ES256 and BLS keys only");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+        }
+        assert_eq!(plugin.lifecycle.lock().unwrap().len(), 1);
+        assert_eq!(plugin.state.lock().unwrap().keys.len(), 1);
     }
 
     #[tokio::test]

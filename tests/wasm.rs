@@ -25,7 +25,7 @@ fn get_str(obj: &JsValue, key: &str) -> String {
 #[wasm_bindgen_test]
 async fn generate_sign_and_verify_public_key_matches() {
     let mgr = WscdManagerJs::new().expect("construct manager");
-    let kid = mgr.generate_key().await.expect("generate key");
+    let kid = mgr.generate_key("ES256").await.expect("generate key");
 
     let sig = mgr
         .sign(&kid, &[1, 2, 3, 4])
@@ -62,7 +62,7 @@ fn security_properties_reports_software_for_softkey() {
 #[wasm_bindgen_test]
 async fn generate_then_security_properties_reports_software() {
     let mgr = WscdManagerJs::new().expect("construct manager");
-    let kid = mgr.generate_key().await.expect("generate key");
+    let kid = mgr.generate_key("ES256").await.expect("generate key");
 
     let props = mgr
         .security_properties(&kid)
@@ -77,7 +77,7 @@ async fn generate_then_security_properties_reports_software() {
 #[wasm_bindgen_test]
 async fn export_and_import_container_round_trips_keys() {
     let mgr1 = WscdManagerJs::new().expect("construct manager 1");
-    let kid = mgr1.generate_key().await.expect("generate key");
+    let kid = mgr1.generate_key("ES256").await.expect("generate key");
     let container = mgr1.export_container().expect("export container");
     assert!(
         !container.is_empty(),
@@ -129,7 +129,7 @@ fn fresh_manager_has_only_softkey() {
 async fn generate_on_unregistered_fido2_is_a_no_plugin_error() {
     let mgr = WscdManagerJs::new().expect("construct manager");
     let err = mgr
-        .generate_key_with_plugin("fido2")
+        .generate_key_with_plugin("fido2", "ES256")
         .await
         .expect_err("fido2 is not registered yet");
     let msg = format!("{:?}", JsValue::from(err));
@@ -154,7 +154,7 @@ async fn register_fido2_makes_the_plugin_reachable_from_js() {
     // the browser's, proving dispatch went to the fido2 plugin and not to
     // the manager's "no plugin found".
     let err = mgr
-        .generate_key_with_plugin("fido2")
+        .generate_key_with_plugin("fido2", "ES256")
         .await
         .expect_err("no authenticator in headless Chrome");
     let msg = format!("{:?}", JsValue::from(err));
@@ -173,7 +173,7 @@ async fn register_fido2_makes_the_plugin_reachable_from_js() {
     }
 
     // Softkey keeps working next to it, and is still the default.
-    let kid = mgr.generate_key().await.expect("softkey generate");
+    let kid = mgr.generate_key("ES256").await.expect("softkey generate");
     let props = mgr.security_properties(&kid).unwrap();
     assert_eq!(get_str(&props, "key_storage"), "software");
 }
@@ -203,4 +203,44 @@ fn fido2_state_round_trips_through_export_and_register_with_state() {
 
     let garbage = mgr2.register_fido2_with_state(b"not a state blob");
     assert!(garbage.is_err(), "a corrupt blob is an error, not a panic");
+}
+
+// ─── Algorithms ─────────────────────────────────────────────────────────────
+
+#[wasm_bindgen_test]
+async fn es256_and_es384_keys_report_their_algorithm_across_a_container_import() {
+    let mgr1 = WscdManagerJs::new().expect("construct manager 1");
+    let p256 = mgr1.generate_key("ES256").await.expect("ES256 key");
+    let p384 = mgr1.generate_key("ES384").await.expect("ES384 key");
+
+    let jwk = mgr1.export_public_key(&p384).await.unwrap();
+    assert_eq!(get_str(&jwk, "crv"), "P-384");
+    let jwk = mgr1.export_public_key(&p256).await.unwrap();
+    assert_eq!(get_str(&jwk, "crv"), "P-256");
+
+    let mgr2 = WscdManagerJs::new().expect("construct manager 2");
+    mgr2.import_container(&mgr1.export_container().unwrap())
+        .expect("import container");
+
+    for mgr in [&mgr1, &mgr2] {
+        for (kid, name, len) in [(&p256, "ES256", 64), (&p384, "ES384", 96)] {
+            assert_eq!(mgr.key_algorithm_name(kid).await.unwrap(), name);
+            let sig = mgr.sign(kid, b"data").await.expect("sign");
+            assert_eq!(sig.len(), len, "{name} signature length");
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+async fn an_unknown_algorithm_name_is_an_error_not_a_default() {
+    let mgr = WscdManagerJs::new().expect("construct manager");
+    for name in ["ES999", "es256", ""] {
+        let err = mgr
+            .generate_key(name)
+            .await
+            .expect_err("an unknown algorithm must be refused");
+        let msg = format!("{:?}", JsValue::from(err));
+        assert!(msg.contains("unknown algorithm"), "{name}: {msg}");
+    }
+    assert!(mgr.key_algorithm_name("no-such-key").await.is_err());
 }

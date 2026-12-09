@@ -535,3 +535,134 @@ async fn apple_se_coexists_with_a_second_independently_registered_plugin() {
     manager.delete_key(&soft_key.kid).await.unwrap();
     assert!(manager.export_public_key(&se_key.kid).await.is_ok());
 }
+
+/// A plugin asked for an algorithm it cannot make refuses with
+/// `Unsupported`, before touching hardware, and never makes a key for a
+/// different algorithm instead. Before this was checked, previewSign
+/// answered an ES384 request with an ARKG-P256 key.
+#[tokio::test]
+async fn plugins_refuse_algorithms_they_cannot_make() {
+    struct UnreachableTransport;
+
+    #[async_trait]
+    impl siros_wscd_manager::callbacks::Ctap2Transport for UnreachableTransport {
+        async fn ctap2_send_command(&self, _command: &[u8]) -> Result<Vec<u8>> {
+            panic!("an unsupported algorithm must be refused without touching the authenticator");
+        }
+    }
+
+    let cases: Vec<(Arc<dyn WscdPlugin>, Vec<Algorithm>)> = vec![
+        (
+            Arc::new(SoftkeyPlugin::new()),
+            vec![Algorithm::Bls12381G1Schnorr],
+        ),
+        (
+            Arc::new(
+                siros_wscd_manager::plugins::fido2_sign::Fido2SignPlugin::new(Box::new(
+                    UnreachableTransport,
+                )),
+            ),
+            vec![Algorithm::ES384, Algorithm::EdDSA],
+        ),
+    ];
+
+    for (plugin, refused) in cases {
+        for algorithm in refused {
+            let err = plugin
+                .generate_key(algorithm, &StubAuth, &NoopProgress)
+                .await
+                .expect_err(&format!("{}: {algorithm} must be refused", plugin.id()));
+            assert!(
+                matches!(err, WscdError::Unsupported { .. }),
+                "{}: {algorithm} gave {err:?}",
+                plugin.id()
+            );
+        }
+        assert!(plugin.list_keys().await.unwrap().is_empty());
+    }
+}
+
+/// ES256 hardware keys and ES384 software keys on one manager. The
+/// Secure Enclave refuses ES384, so a level-driven generation that lists
+/// it first moves on to softkey; each key keeps its own algorithm.
+#[cfg(feature = "plugin-apple-se")]
+#[tokio::test]
+async fn es384_requests_pass_over_the_secure_enclave_to_a_plugin_that_can_serve_them() {
+    use siros_wscd_manager::plugins::apple_secure_enclave::AppleSecureEnclavePlugin;
+    use siros_wscd_manager::SecureEnclaveCallback;
+
+    struct FakeSecureEnclave;
+
+    #[async_trait]
+    impl SecureEnclaveCallback for FakeSecureEnclave {
+        async fn generate_key(
+            &self,
+            key_tag: &str,
+        ) -> Result<siros_wscd_manager::SecureEnclavePublicKey> {
+            let mut x = vec![1u8; 32];
+            x[..key_tag.len().min(32)]
+                .copy_from_slice(&key_tag.as_bytes()[..key_tag.len().min(32)]);
+            Ok(siros_wscd_manager::SecureEnclavePublicKey {
+                x,
+                y: vec![2u8; 32],
+            })
+        }
+        async fn sign(&self, _key_tag: &str, _data: &[u8]) -> Result<Vec<u8>> {
+            Ok(vec![0u8; 64])
+        }
+        async fn delete_key(&self, _key_tag: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut manager = WscdManager::new(WscdConfig {
+        default_plugin: "softkey".into(),
+        ..Default::default()
+    });
+    manager.register_plugin(Arc::new(SoftkeyPlugin::new()));
+    manager.register_plugin(Arc::new(AppleSecureEnclavePlugin::new(Box::new(
+        FakeSecureEnclave,
+    ))));
+
+    let err = manager
+        .generate_key_with_plugin("apple-se", Algorithm::ES384, &StubAuth, &NoopProgress)
+        .await
+        .expect_err("the Secure Enclave is P-256 only");
+    assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+
+    let candidates = vec!["apple-se".to_string(), "softkey".to_string()];
+    let es384 = manager
+        .generate_key_for_level(
+            CertificationLevel::Unattested,
+            &candidates,
+            Algorithm::ES384,
+            &StubAuth,
+            &NoopProgress,
+        )
+        .await
+        .expect("softkey serves ES384");
+    assert_eq!(es384.public_key_jwk["crv"], "P-384");
+    let es256 = manager
+        .generate_key_for_level(
+            CertificationLevel::Unattested,
+            &candidates,
+            Algorithm::ES256,
+            &StubAuth,
+            &NoopProgress,
+        )
+        .await
+        .expect("the Secure Enclave serves ES256");
+
+    let keys = manager.list_keys().await.unwrap();
+    let find = |kid: &KeyId| keys.iter().find(|k| &k.kid == kid).unwrap();
+    assert_eq!(find(&es384.kid).plugin_id, "softkey");
+    assert_eq!(find(&es384.kid).algorithm, Algorithm::ES384);
+    assert_eq!(find(&es256.kid).plugin_id, "apple-se");
+    assert_eq!(find(&es256.kid).algorithm, Algorithm::ES256);
+
+    let sig = manager
+        .sign(&es384.kid, b"x", Algorithm::ES384, &StubAuth, &NoopProgress)
+        .await
+        .unwrap();
+    assert_eq!(sig.0.len(), 96);
+}

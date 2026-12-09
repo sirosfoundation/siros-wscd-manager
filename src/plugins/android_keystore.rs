@@ -23,8 +23,9 @@ use crate::types::{
 /// routed through `resolve_for_generate`/`WscdSelectionPolicy` for WIA.
 pub const PLUGIN_ID: &str = "android-keystore";
 
-/// Android Keystore WSCD plugin: EC P-256 keys that never leave the
-/// device's TEE or StrongBox.
+/// Android Keystore WSCD plugin: EC keys (ES256 or ES384, recorded per
+/// key) that never leave the device's TEE or StrongBox. StrongBox is P-256
+/// only, so an ES384 key always goes to the TEE.
 ///
 /// **One plugin instance, two callers** (mirrors how [`crate::plugins::fido2_sign::Fido2SignPlugin`]
 /// already serves both roles — see that type's doc comment):
@@ -93,6 +94,11 @@ struct StoredAndroidKey {
     /// internal identifier never exposed outside this plugin (the `kid`
     /// above is what the rest of the stack, and the host app, sees).
     alias: String,
+    /// The algorithm the key was generated for. Records written before
+    /// this field existed are ES256: this plugin made no other keys then,
+    /// and `from_state` checks the stored JWK agrees.
+    #[serde(default = "legacy_algorithm")]
+    algorithm: Algorithm,
     public_key_jwk: serde_json::Value,
     /// DER chain, leaf first, from `AndroidKeystoreCallback::certificate_chain`
     /// at generation time.
@@ -110,6 +116,23 @@ struct StoredAndroidKey {
     /// wire-shape change).
     user_authentication_methods: Vec<String>,
     created_at: i64,
+}
+
+/// The algorithm of a record written before `StoredAndroidKey::algorithm`
+/// existed, when this plugin only made ES256 keys.
+fn legacy_algorithm() -> Algorithm {
+    Algorithm::ES256
+}
+
+/// Whether this plugin makes keys for `algorithm` at all.
+fn supported(algorithm: Algorithm) -> bool {
+    matches!(algorithm, Algorithm::ES256 | Algorithm::ES384)
+}
+
+/// Whether StrongBox can hold a key for `algorithm`. StrongBox
+/// implementations are only required to support P-256.
+fn strongbox_supports(algorithm: Algorithm) -> bool {
+    matches!(algorithm, Algorithm::ES256)
 }
 
 impl AndroidKeystorePlugin {
@@ -135,6 +158,15 @@ impl AndroidKeystorePlugin {
             .map_err(|e| WscdError::Serialization(e.to_string()))?;
         let mut keys = HashMap::with_capacity(exported.keys.len());
         for k in exported.keys {
+            if !supported(k.algorithm) {
+                return Err(WscdError::Serialization(format!(
+                    "stored key '{}' records algorithm {}, which this plugin does not make",
+                    k.kid, k.algorithm
+                )));
+            }
+            k.algorithm
+                .check_public_jwk(&k.public_key_jwk)
+                .map_err(|e| WscdError::Serialization(format!("stored key '{}': {e}", k.kid)))?;
             keys.entry(k.kid.clone()).or_insert(k);
         }
         Ok(Self {
@@ -205,14 +237,27 @@ impl AndroidKeystorePlugin {
     /// (siros-sdk-kotlin) exactly, including `unlocked_device_required:
     /// false` (this plugin's keys are never gated on the phone being
     /// unlocked) and no per-use user-authentication methods.
+    ///
+    /// An algorithm StrongBox cannot hold (ES384) goes straight to the TEE.
     async fn best_effort_generate(
         &self,
+        algorithm: Algorithm,
         attestation_challenge: &[u8],
     ) -> Result<(String, AndroidKeystoreSecurityLevel)> {
+        if !strongbox_supports(algorithm) {
+            return self.generate_in_tee(algorithm, attestation_challenge).await;
+        }
         let alias = Self::new_alias();
         match self
             .callback
-            .generate(&alias, Some(attestation_challenge), true, &[], false)
+            .generate(
+                &alias,
+                algorithm,
+                Some(attestation_challenge),
+                true,
+                &[],
+                false,
+            )
             .await
         {
             Ok(level) => Ok((alias, level)),
@@ -233,21 +278,35 @@ impl AndroidKeystorePlugin {
                         ),
                     });
                 }
-                let tee_alias = Self::new_alias();
-                match self
-                    .callback
-                    .generate(&tee_alias, Some(attestation_challenge), false, &[], false)
-                    .await
-                {
-                    Ok(level) => Ok((tee_alias, level)),
-                    Err(e) => Err(Self::delete_after_failed_generate(
-                        self.callback.as_ref(),
-                        &tee_alias,
-                        e,
-                    )
-                    .await),
-                }
+                self.generate_in_tee(algorithm, attestation_challenge).await
             }
+            Err(e) => {
+                Err(Self::delete_after_failed_generate(self.callback.as_ref(), &alias, e).await)
+            }
+        }
+    }
+
+    /// Generates in the TEE (`strong_box: false`) under a fresh alias,
+    /// cleaning up that alias if generation fails.
+    async fn generate_in_tee(
+        &self,
+        algorithm: Algorithm,
+        attestation_challenge: &[u8],
+    ) -> Result<(String, AndroidKeystoreSecurityLevel)> {
+        let alias = Self::new_alias();
+        match self
+            .callback
+            .generate(
+                &alias,
+                algorithm,
+                Some(attestation_challenge),
+                false,
+                &[],
+                false,
+            )
+            .await
+        {
+            Ok(level) => Ok((alias, level)),
             Err(e) => {
                 Err(Self::delete_after_failed_generate(self.callback.as_ref(), &alias, e).await)
             }
@@ -315,7 +374,7 @@ impl AndroidKeystorePlugin {
         attestation_challenge: &[u8],
         progress: &dyn ProgressCallback,
     ) -> Result<GeneratedKey> {
-        if algorithm != Algorithm::ES256 {
+        if !supported(algorithm) {
             return Err(WscdError::Unsupported {
                 plugin: PLUGIN_ID.to_string(),
                 op: format!("generate_key({algorithm})"),
@@ -332,7 +391,9 @@ impl AndroidKeystorePlugin {
             })
             .await;
 
-        let (alias, security_level) = self.best_effort_generate(attestation_challenge).await?;
+        let (alias, security_level) = self
+            .best_effort_generate(algorithm, attestation_challenge)
+            .await?;
 
         // From here on a real hardware key exists under `alias`. Any
         // failure below must delete it before returning - this plugin only
@@ -341,7 +402,7 @@ impl AndroidKeystorePlugin {
         // state and unreachable by any later `delete_key` call, accumulating
         // silently on every retry.
         match self
-            .finish_generate_key(&alias, security_level, attestation_challenge)
+            .finish_generate_key(&alias, algorithm, security_level, attestation_challenge)
             .await
         {
             Ok(result) => {
@@ -362,16 +423,21 @@ impl AndroidKeystorePlugin {
     async fn finish_generate_key(
         &self,
         alias: &str,
+        algorithm: Algorithm,
         security_level: AndroidKeystoreSecurityLevel,
         attestation_challenge: &[u8],
     ) -> Result<GeneratedKey> {
         let certificates = self.callback.certificate_chain(alias).await?;
         let public_key_jwk = self.callback.public_key_jwk(alias).await?;
+        // The host made the key; a key on another curve than the one asked
+        // for must not be recorded as this algorithm.
+        algorithm.check_public_jwk(&public_key_jwk)?;
         let kid = crate::plugins::jwk_thumbprint(&public_key_jwk)?;
 
         let stored = StoredAndroidKey {
             kid: kid.clone(),
             alias: alias.to_string(),
+            algorithm,
             public_key_jwk: public_key_jwk.clone(),
             certificates,
             client_data_hash: attestation_challenge.to_vec(),
@@ -450,16 +516,19 @@ impl WscdPlugin for AndroidKeystorePlugin {
         _auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<Signature> {
-        let alias = {
+        // The key's own algorithm decides the digest, not the caller's
+        // argument (same rule as the other plugins).
+        let (alias, algorithm) = {
             let state = self.lock_state();
-            Self::find_key(&state, kid)?.alias.clone()
+            let key = Self::find_key(&state, kid)?;
+            (key.alias.clone(), key.algorithm)
         };
         progress
             .on_progress(OperationProgress::Started {
                 operation: "sign".to_string(),
             })
             .await;
-        let sig = self.callback.sign(&alias, data).await?;
+        let sig = self.callback.sign(&alias, algorithm, data).await?;
         progress.on_progress(OperationProgress::Complete).await;
         Ok(Signature(sig))
     }
@@ -471,7 +540,7 @@ impl WscdPlugin for AndroidKeystorePlugin {
             .values()
             .map(|k| KeyInfo {
                 kid: KeyId(k.kid.clone()),
-                algorithm: Algorithm::ES256,
+                algorithm: k.algorithm,
                 plugin_id: PLUGIN_ID.to_string(),
                 created_at: k.created_at,
             })
@@ -595,6 +664,11 @@ mod tests {
         /// When true, a non-StrongBox (TEE) `generate` call always fails -
         /// for proving the best-effort TEE retry's own cleanup path.
         tee_generate_fails: std::sync::atomic::AtomicBool,
+        /// When set, `generate` makes a key on this curve whatever it was
+        /// asked for - a host that silently substitutes a curve.
+        substitute_curve: StdMutex<Option<&'static str>>,
+        /// The algorithm each `sign` call was given, in order.
+        sign_algorithms: StdMutex<Vec<Algorithm>>,
     }
 
     struct FakeKey {
@@ -619,6 +693,8 @@ mod tests {
                 delete_calls: AtomicUsize::new(0),
                 public_key_jwk_fails: std::sync::atomic::AtomicBool::new(false),
                 tee_generate_fails: std::sync::atomic::AtomicBool::new(false),
+                substitute_curve: StdMutex::new(None),
+                sign_algorithms: StdMutex::new(Vec::new()),
             }
         }
 
@@ -645,11 +721,23 @@ mod tests {
         async fn generate(
             &self,
             alias: &str,
+            algorithm: Algorithm,
             attestation_challenge: Option<&[u8]>,
             strong_box: bool,
             _user_authentication_methods: &[String],
             _unlocked_device_required: bool,
         ) -> Result<AndroidKeystoreSecurityLevel> {
+            // Real StrongBox is P-256 only; the plugin must never ask.
+            assert!(
+                !strong_box || algorithm == Algorithm::ES256,
+                "StrongBox requested for {algorithm}"
+            );
+            let (crv, width) = match algorithm {
+                Algorithm::ES256 => ("P-256", 32),
+                Algorithm::ES384 => ("P-384", 48),
+                other => panic!("the plugin asked the host for {other}"),
+            };
+            let crv = self.substitute_curve.lock().unwrap().unwrap_or(crv);
             if strong_box {
                 self.strongbox_attempts.fetch_add(1, Ordering::SeqCst);
                 if !self.strongbox_available {
@@ -666,9 +754,9 @@ mod tests {
             // A distinct-enough fake EC JWK per alias so two generated keys
             // never collide on kid (the thumbprint is over x/y).
             let jwk = serde_json::json!({
-                "kty": "EC", "crv": "P-256",
+                "kty": "EC", "crv": crv,
                 "x": Base64UrlUnpadded::encode_string(alias.as_bytes()),
-                "y": Base64UrlUnpadded::encode_string(&[7u8; 32]),
+                "y": Base64UrlUnpadded::encode_string(&vec![7u8; width]),
             });
             self.keys.lock().unwrap().insert(
                 alias.to_string(),
@@ -702,7 +790,8 @@ mod tests {
             Ok(vec![])
         }
 
-        async fn sign(&self, _alias: &str, data: &[u8]) -> Result<Vec<u8>> {
+        async fn sign(&self, _alias: &str, algorithm: Algorithm, data: &[u8]) -> Result<Vec<u8>> {
+            self.sign_algorithms.lock().unwrap().push(algorithm);
             Ok(data.to_vec())
         }
 
@@ -1059,6 +1148,150 @@ mod tests {
         assert!(err.to_string().contains("empty"), "{err}");
     }
 
+    /// ES384 and ES256 keys side by side on one plugin: the ES384 key goes
+    /// straight to the TEE (StrongBox is P-256 only), and each key keeps
+    /// its own algorithm for listing, export and signing.
+    #[tokio::test]
+    async fn es384_keys_go_to_the_tee_and_keep_their_algorithm() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+
+        let p384 = plugin
+            .generate_key(Algorithm::ES384, &NoAuth, &NoopProgress)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.strongbox_attempts.load(Ordering::SeqCst),
+            0,
+            "StrongBox must not be tried for P-384"
+        );
+        assert_eq!(p384.public_key_jwk["crv"], "P-384");
+        let p256 = plugin
+            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .await
+            .unwrap();
+        assert_eq!(fake.strongbox_attempts.load(Ordering::SeqCst), 1);
+
+        {
+            let state = plugin.lock_state();
+            assert_eq!(
+                state.keys[p384.kid.as_str()].security_level,
+                AndroidKeystoreSecurityLevel::TrustedExecution
+            );
+            assert_eq!(
+                state.keys[p256.kid.as_str()].security_level,
+                AndroidKeystoreSecurityLevel::StrongBox
+            );
+        }
+
+        let listed: HashMap<_, _> = plugin
+            .list_keys()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.kid, k.algorithm))
+            .collect();
+        assert_eq!(listed[&p384.kid], Algorithm::ES384);
+        assert_eq!(listed[&p256.kid], Algorithm::ES256);
+
+        // The key's own algorithm reaches the host, whatever the caller says.
+        for kid in [&p384.kid, &p256.kid] {
+            plugin
+                .sign(kid, b"tbs", Algorithm::ES256, &NoAuth, &NoopProgress)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            *fake.sign_algorithms.lock().unwrap(),
+            vec![Algorithm::ES384, Algorithm::ES256]
+        );
+
+        // Both survive an export/restore with their algorithms.
+        let restored = AndroidKeystorePlugin::from_state(
+            Box::new(FakeCallback::new(true)),
+            &plugin.export_state().unwrap(),
+        )
+        .unwrap();
+        let restored: HashMap<_, _> = restored
+            .list_keys()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|k| (k.kid, k.algorithm))
+            .collect();
+        assert_eq!(restored, listed);
+    }
+
+    /// A host that makes a key on another curve than the one asked for is
+    /// refused, and the key it made is deleted.
+    #[tokio::test]
+    async fn a_host_key_on_the_wrong_curve_is_refused_and_deleted() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        *fake.substitute_curve.lock().unwrap() = Some("P-256");
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+
+        let err = plugin
+            .generate_key(Algorithm::ES384, &NoAuth, &NoopProgress)
+            .await
+            .expect_err("a P-256 key must not be recorded as ES384");
+        assert!(matches!(err, WscdError::Crypto(_)), "got {err:?}");
+        assert!(fake.keys.lock().unwrap().is_empty(), "the key was deleted");
+        assert!(plugin.list_keys().await.unwrap().is_empty());
+    }
+
+    /// Algorithms the Android Keystore plugin does not make are refused
+    /// before the host is called.
+    #[tokio::test]
+    async fn algorithms_other_than_es256_and_es384_are_refused() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        for algorithm in [Algorithm::EdDSA, Algorithm::Bls12381G1Schnorr] {
+            let err = plugin
+                .generate_key(algorithm, &NoAuth, &NoopProgress)
+                .await
+                .expect_err("must be refused");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+        }
+        assert!(fake.keys.lock().unwrap().is_empty());
+    }
+
+    /// A record from before `algorithm` was stored loads as ES256; a record
+    /// whose JWK does not match its algorithm is refused.
+    #[tokio::test]
+    async fn restored_records_are_checked_against_their_algorithm() {
+        let record = |algorithm: Option<&str>, crv: &str| {
+            let mut key = serde_json::json!({
+                "kid": "k", "alias": "a",
+                "public_key_jwk": {"kty": "EC", "crv": crv, "x": "AA", "y": "AA"},
+                "certificates": [], "client_data_hash": [],
+                "security_level": "TrustedExecution",
+                "user_authentication_methods": [], "created_at": 0
+            });
+            if let Some(algorithm) = algorithm {
+                key["algorithm"] = algorithm.into();
+            }
+            serde_json::to_vec(&serde_json::json!({ "keys": [key] })).unwrap()
+        };
+        let load = |bytes: Vec<u8>| {
+            AndroidKeystorePlugin::from_state(Box::new(FakeCallback::new(true)), &bytes)
+        };
+
+        let legacy = load(record(None, "P-256")).unwrap();
+        assert_eq!(
+            legacy.list_keys().await.unwrap()[0].algorithm,
+            Algorithm::ES256
+        );
+        let p384 = load(record(Some("ES384"), "P-384")).unwrap();
+        assert_eq!(
+            p384.list_keys().await.unwrap()[0].algorithm,
+            Algorithm::ES384
+        );
+
+        assert!(load(record(Some("ES384"), "P-256")).is_err());
+        assert!(load(record(None, "P-384")).is_err());
+        assert!(load(record(Some("EdDSA"), "P-256")).is_err());
+    }
+
     /// Thin `Arc` forwarder so a test can keep its own handle to a
     /// [`FakeCallback`] (to assert on its state) while also handing the
     /// plugin a `Box<dyn AndroidKeystoreCallback>` it owns.
@@ -1068,6 +1301,7 @@ mod tests {
         async fn generate(
             &self,
             alias: &str,
+            algorithm: Algorithm,
             attestation_challenge: Option<&[u8]>,
             strong_box: bool,
             user_authentication_methods: &[String],
@@ -1076,6 +1310,7 @@ mod tests {
             self.0
                 .generate(
                     alias,
+                    algorithm,
                     attestation_challenge,
                     strong_box,
                     user_authentication_methods,
@@ -1095,8 +1330,8 @@ mod tests {
         async fn user_authentication_methods(&self, alias: &str) -> Result<Vec<String>> {
             self.0.user_authentication_methods(alias).await
         }
-        async fn sign(&self, alias: &str, data: &[u8]) -> Result<Vec<u8>> {
-            self.0.sign(alias, data).await
+        async fn sign(&self, alias: &str, algorithm: Algorithm, data: &[u8]) -> Result<Vec<u8>> {
+            self.0.sign(alias, algorithm, data).await
         }
         async fn aliases(&self) -> Result<Vec<String>> {
             self.0.aliases().await

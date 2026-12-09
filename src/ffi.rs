@@ -39,6 +39,9 @@ use crate::types::{
 #[derive(uniffi::Enum, Clone)]
 pub enum FfiAlgorithm {
     ES256,
+    /// ECDSA P-384 / SHA-384 (COSE -35). Served by `softkey` and
+    /// `android-keystore` (TEE only); every other plugin refuses it.
+    ES384,
     EdDSA,
     /// See [`InternalAlgorithm::Bls12381G1Schnorr`] — BBS key binding,
     /// COSE -65609. Only the `fido2` plugin can serve this, and only on
@@ -50,6 +53,7 @@ impl From<FfiAlgorithm> for InternalAlgorithm {
     fn from(a: FfiAlgorithm) -> Self {
         match a {
             FfiAlgorithm::ES256 => InternalAlgorithm::ES256,
+            FfiAlgorithm::ES384 => InternalAlgorithm::ES384,
             FfiAlgorithm::EdDSA => InternalAlgorithm::EdDSA,
             FfiAlgorithm::Bls12381G1Schnorr => InternalAlgorithm::Bls12381G1Schnorr,
         }
@@ -60,6 +64,7 @@ impl From<InternalAlgorithm> for FfiAlgorithm {
     fn from(a: InternalAlgorithm) -> Self {
         match a {
             InternalAlgorithm::ES256 => FfiAlgorithm::ES256,
+            InternalAlgorithm::ES384 => FfiAlgorithm::ES384,
             InternalAlgorithm::EdDSA => FfiAlgorithm::EdDSA,
             InternalAlgorithm::Bls12381G1Schnorr => FfiAlgorithm::Bls12381G1Schnorr,
         }
@@ -218,6 +223,8 @@ pub struct FfiRegisterLifecycleRequest {
     pub plugin_id: String,
     pub context_id: String,
     pub factor_kind: FfiFactorKind,
+    /// Algorithm of the key the context is registered with.
+    pub algorithm: FfiAlgorithm,
 }
 
 impl From<FfiRegisterLifecycleRequest> for InternalRegisterLifecycleRequest {
@@ -226,6 +233,7 @@ impl From<FfiRegisterLifecycleRequest> for InternalRegisterLifecycleRequest {
             plugin_id: v.plugin_id,
             context_id: v.context_id,
             factor_kind: v.factor_kind.into(),
+            algorithm: v.algorithm.into(),
         }
     }
 }
@@ -249,6 +257,8 @@ impl From<FfiActivateLifecycleRequest> for InternalActivateLifecycleRequest {
 pub struct FfiRotateLifecycleRequest {
     pub plugin_id: String,
     pub context_id: String,
+    /// Algorithm of the replacement key.
+    pub algorithm: FfiAlgorithm,
 }
 
 impl From<FfiRotateLifecycleRequest> for InternalRotateLifecycleRequest {
@@ -256,6 +266,7 @@ impl From<FfiRotateLifecycleRequest> for InternalRotateLifecycleRequest {
         InternalRotateLifecycleRequest {
             plugin_id: v.plugin_id,
             context_id: v.context_id,
+            algorithm: v.algorithm.into(),
         }
     }
 }
@@ -673,9 +684,12 @@ impl From<FfiAndroidKeystoreSecurityLevel> for InternalAndroidKeystoreSecurityLe
 #[cfg(feature = "plugin-android-keystore")]
 #[uniffi::export(callback_interface)]
 pub trait FfiAndroidKeystoreCallback: Send + Sync {
+    /// `algorithm` is `ES256` (secp256r1, SHA-256) or `ES384` (secp384r1,
+    /// SHA-384); `strong_box` is never set for `ES384`.
     fn generate(
         &self,
         alias: String,
+        algorithm: FfiAlgorithm,
         attestation_challenge: Option<Vec<u8>>,
         strong_box: bool,
         user_authentication_methods: Vec<String>,
@@ -694,7 +708,14 @@ pub trait FfiAndroidKeystoreCallback: Send + Sync {
 
     fn user_authentication_methods(&self, alias: String) -> Result<Vec<String>, FfiWscdError>;
 
-    fn sign(&self, alias: String, data: Vec<u8>) -> Result<Vec<u8>, FfiWscdError>;
+    /// Signs with `alias`'s key using `algorithm`'s digest (the algorithm
+    /// the key was generated for); raw `r || s`.
+    fn sign(
+        &self,
+        alias: String,
+        algorithm: FfiAlgorithm,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>, FfiWscdError>;
 
     fn aliases(&self) -> Result<Vec<String>, FfiWscdError>;
 
@@ -1081,6 +1102,7 @@ impl cb::AndroidKeystoreCallback for AndroidKeystoreCallbackBridge {
     async fn generate(
         &self,
         alias: &str,
+        algorithm: InternalAlgorithm,
         attestation_challenge: Option<&[u8]>,
         strong_box: bool,
         user_authentication_methods: &[String],
@@ -1089,6 +1111,7 @@ impl cb::AndroidKeystoreCallback for AndroidKeystoreCallbackBridge {
         self.inner
             .generate(
                 alias.to_string(),
+                algorithm.into(),
                 attestation_challenge.map(|c| c.to_vec()),
                 strong_box,
                 user_authentication_methods.to_vec(),
@@ -1128,9 +1151,14 @@ impl cb::AndroidKeystoreCallback for AndroidKeystoreCallbackBridge {
             .map_err(|e| InternalError::Callback(format!("{e}")))
     }
 
-    async fn sign(&self, alias: &str, data: &[u8]) -> crate::error::Result<Vec<u8>> {
+    async fn sign(
+        &self,
+        alias: &str,
+        algorithm: InternalAlgorithm,
+        data: &[u8],
+    ) -> crate::error::Result<Vec<u8>> {
         self.inner
-            .sign(alias.to_string(), data.to_vec())
+            .sign(alias.to_string(), algorithm.into(), data.to_vec())
             .map_err(|e| InternalError::Callback(format!("{e}")))
     }
 
@@ -2170,6 +2198,81 @@ mod ffi_boundary_tests {
         let vk = VerifyingKey::from(p256::PublicKey::from_sec1_bytes(&sec1).unwrap());
         vk.verify(data, &Signature::from_slice(signature).unwrap())
             .expect("the signature must verify under the exported public key");
+    }
+
+    /// ES384 across the boundary: a P-384 JWK, a 96-octet signature that
+    /// verifies under it, `list_keys` reporting ES384 next to an ES256 key,
+    /// and both surviving a container round trip.
+    #[test]
+    fn es384_keys_cross_the_boundary_alongside_es256() {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        use p384::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+
+        let manager = FfiWscdManager::new(FfiWscdConfig {
+            default_plugin: "softkey".to_string(),
+            softkey_keys_file: String::new(),
+        });
+        manager.register_softkey_plugin().unwrap();
+
+        let (auth, progress) = callbacks();
+        let p384 = manager
+            .generate_key(FfiAlgorithm::ES384, auth, progress)
+            .unwrap();
+        let (auth, progress) = callbacks();
+        let p256 = manager
+            .generate_key(FfiAlgorithm::ES256, auth, progress)
+            .unwrap();
+
+        let jwk: serde_json::Value = serde_json::from_str(&p384.public_key_jwk).unwrap();
+        assert_eq!(jwk["crv"], "P-384");
+        let mut sec1 = vec![0x04u8];
+        sec1.extend(Base64UrlUnpadded::decode_vec(jwk["x"].as_str().unwrap()).unwrap());
+        sec1.extend(Base64UrlUnpadded::decode_vec(jwk["y"].as_str().unwrap()).unwrap());
+        let vk = VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+
+        let (auth, progress) = callbacks();
+        let signature = manager
+            .sign(
+                p384.kid.clone(),
+                b"payload".to_vec(),
+                FfiAlgorithm::ES384,
+                auth,
+                progress,
+            )
+            .unwrap();
+        assert_eq!(signature.data.len(), 96);
+        vk.verify(b"payload", &Signature::from_slice(&signature.data).unwrap())
+            .expect("the ES384 signature must verify under the exported P-384 key");
+
+        let algorithms = |m: &FfiWscdManager| {
+            let mut found: Vec<(String, &'static str)> = m
+                .list_keys()
+                .unwrap()
+                .into_iter()
+                .map(|k| {
+                    let name = match k.algorithm {
+                        FfiAlgorithm::ES256 => "ES256",
+                        FfiAlgorithm::ES384 => "ES384",
+                        _ => "other",
+                    };
+                    (k.kid, name)
+                })
+                .collect();
+            found.sort();
+            found
+        };
+        let mut expected = vec![(p384.kid.clone(), "ES384"), (p256.kid.clone(), "ES256")];
+        expected.sort();
+        assert_eq!(algorithms(&manager), expected);
+
+        let restored = FfiWscdManager::new(FfiWscdConfig {
+            default_plugin: "softkey".to_string(),
+            softkey_keys_file: String::new(),
+        });
+        restored
+            .import_softkey_container(manager.export_softkey_container().unwrap())
+            .unwrap();
+        assert_eq!(algorithms(&restored), expected);
     }
 
     /// Every internal error must reach the host as the matching FFI variant.

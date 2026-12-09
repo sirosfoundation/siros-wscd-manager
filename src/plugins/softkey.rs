@@ -1,10 +1,8 @@
 use async_trait::async_trait;
 use base64ct::{Base64UrlUnpadded, Encoding};
-use ed25519_dalek::{Signer as Ed25519Signer, SigningKey as Ed25519SigningKey};
-use p256::ecdsa::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey};
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::elliptic_curve::Generate;
-use p256::SecretKey;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -26,9 +24,9 @@ use crate::types::{
 
 /// Software-based WSCD plugin that stores keys in a JWE-encrypted container.
 ///
-/// This replicates the Kotlin JweKeystore approach: keys are P-256 ECDSA
-/// keys stored in memory and serialized to an encrypted container that
-/// can be persisted by the host application.
+/// This replicates the Kotlin JweKeystore approach: keys (ES256, ES384 or
+/// EdDSA, recorded per key) are stored in memory and serialized to an
+/// encrypted container that can be persisted by the host application.
 /// The WSCD's own durable backing for the softkey plugin's key
 /// container. The plugin's process memory is a CACHE of this, never the
 /// source of truth: every mutation ([`WscdPlugin::generate_key`],
@@ -112,10 +110,127 @@ struct SoftkeyState {
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredKey {
     kid: String,
-    algorithm: String,
-    /// Private key scalar, base64url-encoded (32 bytes for P-256)
+    /// Serialized by name (`"ES256"`, `"ES384"`, `"EdDSA"`), the same
+    /// strings containers have always held, so older containers load
+    /// unchanged. A name this build does not know fails the load rather
+    /// than being read as some other algorithm.
+    algorithm: Algorithm,
+    /// Private key, base64url-encoded, in the algorithm's own encoding
+    /// (see [`SoftSigningKey`]).
     d: String,
     created_at: i64,
+}
+
+/// A software private key, of whichever algorithm its record names.
+///
+/// The one place in this plugin that knows which curve or scheme an
+/// algorithm uses: generating, loading, signing and exporting a key all go
+/// through it, so adding an algorithm means adding a variant here.
+enum SoftSigningKey {
+    P256(p256::ecdsa::SigningKey),
+    P384(p384::ecdsa::SigningKey),
+    Ed25519(Ed25519SigningKey),
+}
+
+impl SoftSigningKey {
+    /// A fresh key for `algorithm`, or `None` for one this plugin cannot
+    /// make.
+    fn generate(algorithm: Algorithm) -> Option<Self> {
+        match algorithm {
+            Algorithm::ES256 => Some(Self::P256(p256::ecdsa::SigningKey::generate())),
+            Algorithm::ES384 => Some(Self::P384(p384::ecdsa::SigningKey::generate())),
+            Algorithm::EdDSA => Some(Self::Ed25519(Ed25519SigningKey::generate(
+                &mut rand::rand_core::UnwrapErr(rand::rngs::SysRng),
+            ))),
+            // A BBS key binding key must live on BLS12-381 G1; there is no
+            // software implementation here, and a key on another curve
+            // would produce a credential that cannot be presented.
+            Algorithm::Bls12381G1Schnorr => None,
+        }
+    }
+
+    fn load(stored: &StoredKey) -> Result<Self> {
+        let d = Base64UrlUnpadded::decode_vec(&stored.d)
+            .map_err(|e| WscdError::Crypto(e.to_string()))?;
+        let invalid = |e: &dyn std::fmt::Display| {
+            WscdError::Crypto(format!("invalid {} private key: {e}", stored.algorithm))
+        };
+        match stored.algorithm {
+            Algorithm::ES256 => p256::SecretKey::from_slice(&d)
+                .map(|k| Self::P256(k.into()))
+                .map_err(|e| invalid(&e)),
+            Algorithm::ES384 => p384::SecretKey::from_slice(&d)
+                .map(|k| Self::P384(k.into()))
+                .map_err(|e| invalid(&e)),
+            Algorithm::EdDSA => {
+                let bytes: [u8; 32] = d.try_into().map_err(|_| invalid(&"expected 32 octets"))?;
+                Ok(Self::Ed25519(Ed25519SigningKey::from_bytes(&bytes)))
+            }
+            Algorithm::Bls12381G1Schnorr => Err(WscdError::Unsupported {
+                plugin: "softkey".to_string(),
+                op: format!("load a {} key", stored.algorithm),
+            }),
+        }
+    }
+
+    /// The private key in the encoding [`Self::load`] reads.
+    fn secret_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::P256(k) => k.to_bytes().to_vec(),
+            Self::P384(k) => k.to_bytes().to_vec(),
+            Self::Ed25519(k) => k.as_bytes().to_vec(),
+        }
+    }
+
+    /// Signs `data` (hashed by the algorithm's own digest for ECDSA).
+    /// ECDSA signatures are raw `r || s`, as JWS (RFC 7518 §3.4) uses.
+    fn sign(&self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::P256(k) => {
+                let sig: p256::ecdsa::Signature = k.sign(data);
+                sig.to_bytes().to_vec()
+            }
+            Self::P384(k) => {
+                let sig: p384::ecdsa::Signature = k.sign(data);
+                sig.to_bytes().to_vec()
+            }
+            Self::Ed25519(k) => k.sign(data).to_bytes().to_vec(),
+        }
+    }
+
+    fn public_jwk(&self) -> Result<serde_json::Value> {
+        match self {
+            Self::P256(k) => {
+                let point = p256::PublicKey::from(k.verifying_key()).to_sec1_point(false);
+                ec_public_jwk("P-256", point.x(), point.y())
+            }
+            Self::P384(k) => {
+                let point = p384::PublicKey::from(k.verifying_key()).to_sec1_point(false);
+                ec_public_jwk("P-384", point.x(), point.y())
+            }
+            Self::Ed25519(k) => Ok(serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": Base64UrlUnpadded::encode_string(&k.verifying_key().to_bytes()),
+            })),
+        }
+    }
+}
+
+/// An EC public key JWK from its affine coordinates, whatever the curve.
+fn ec_public_jwk(
+    crv: &str,
+    x: Option<impl AsRef<[u8]>>,
+    y: Option<impl AsRef<[u8]>>,
+) -> Result<serde_json::Value> {
+    let x = x.ok_or_else(|| WscdError::Crypto("missing x coordinate".into()))?;
+    let y = y.ok_or_else(|| WscdError::Crypto("missing y coordinate".into()))?;
+    Ok(serde_json::json!({
+        "kty": "EC",
+        "crv": crv,
+        "x": Base64UrlUnpadded::encode_string(x.as_ref()),
+        "y": Base64UrlUnpadded::encode_string(y.as_ref()),
+    }))
 }
 
 /// Wire shape for [`SoftkeyPlugin::export_container`]/[`SoftkeyPlugin::from_container`] -
@@ -266,37 +381,8 @@ impl SoftkeyPlugin {
         serde_json::to_vec(&exported).map_err(|e| WscdError::Serialization(e.to_string()))
     }
 
-    fn load_p256_signing_key(stored: &StoredKey) -> Result<SigningKey> {
-        let scalar_bytes = Base64UrlUnpadded::decode_vec(&stored.d)
-            .map_err(|e| WscdError::Crypto(e.to_string()))?;
-        let secret_key =
-            SecretKey::from_slice(&scalar_bytes).map_err(|e| WscdError::Crypto(e.to_string()))?;
-        Ok(SigningKey::from(secret_key))
-    }
-
     fn now_unix() -> i64 {
         crate::timeutil::now_unix()
-    }
-
-    /// Build a public key JWK from a P-256 verifying key.
-    fn public_key_jwk_p256(vk: &VerifyingKey) -> Result<serde_json::Value> {
-        let point = p256::PublicKey::from(vk).to_sec1_point(false);
-        let x = Base64UrlUnpadded::encode_string(
-            point
-                .x()
-                .ok_or_else(|| WscdError::Crypto("missing x coordinate".into()))?,
-        );
-        let y = Base64UrlUnpadded::encode_string(
-            point
-                .y()
-                .ok_or_else(|| WscdError::Crypto("missing y coordinate".into()))?,
-        );
-        Ok(serde_json::json!({
-            "kty": "EC",
-            "crv": "P-256",
-            "x": x,
-            "y": y,
-        }))
     }
 }
 
@@ -332,40 +418,12 @@ impl WscdPlugin for SoftkeyPlugin {
             })
             .await;
 
-        let (d_encoded, jwk_value) = match algorithm {
-            // Deliberately unsupported rather than silently substituted.
-            // A BBS key binding key must live on BLS12-381 G1; there is no
-            // software fallback here today, and quietly generating a P-256
-            // key would produce a credential that cannot be presented.
-            Algorithm::Bls12381G1Schnorr => {
-                return Err(WscdError::Unsupported {
-                    plugin: self.id().to_string(),
-                    op: "generate_key(Bls12381G1Schnorr)".to_string(),
-                });
-            }
-            Algorithm::ES256 => {
-                let signing_key = SigningKey::generate();
-                let secret_key = signing_key.to_bytes();
-                let verifying_key = signing_key.verifying_key();
-                let d = Base64UrlUnpadded::encode_string(&secret_key);
-                let jwk = Self::public_key_jwk_p256(verifying_key)?;
-                (d, jwk)
-            }
-            Algorithm::EdDSA => {
-                let signing_key = Ed25519SigningKey::generate(&mut rand::rand_core::UnwrapErr(
-                    rand::rngs::SysRng,
-                ));
-                let d = Base64UrlUnpadded::encode_string(signing_key.as_bytes());
-                let public_bytes = signing_key.verifying_key().to_bytes();
-                let x = Base64UrlUnpadded::encode_string(&public_bytes);
-                let jwk = serde_json::json!({
-                    "kty": "OKP",
-                    "crv": "Ed25519",
-                    "x": x,
-                });
-                (d, jwk)
-            }
-        };
+        let key = SoftSigningKey::generate(algorithm).ok_or_else(|| WscdError::Unsupported {
+            plugin: self.id().to_string(),
+            op: format!("generate_key({algorithm})"),
+        })?;
+        let d_encoded = Base64UrlUnpadded::encode_string(&key.secret_bytes());
+        let jwk_value = key.public_jwk()?;
 
         let kid = crate::plugins::jwk_thumbprint(&jwk_value)?;
         {
@@ -375,7 +433,7 @@ impl WscdPlugin for SoftkeyPlugin {
 
             let stored = StoredKey {
                 kid: kid.clone(),
-                algorithm: algorithm.as_str().to_string(),
+                algorithm,
                 d: d_encoded,
                 created_at: now,
             };
@@ -421,29 +479,7 @@ impl WscdPlugin for SoftkeyPlugin {
                     kid: kid.to_string(),
                 })?;
 
-            match stored.algorithm.as_str() {
-                "ES256" => {
-                    let signing_key = Self::load_p256_signing_key(stored)?;
-                    let sig: p256::ecdsa::Signature = signing_key.sign(data);
-                    sig.to_bytes().to_vec()
-                }
-                "EdDSA" => {
-                    let scalar_bytes = Base64UrlUnpadded::decode_vec(&stored.d)
-                        .map_err(|e| WscdError::Crypto(e.to_string()))?;
-                    let key_bytes: [u8; 32] = scalar_bytes
-                        .try_into()
-                        .map_err(|_| WscdError::Crypto("invalid Ed25519 key length".into()))?;
-                    let signing_key = Ed25519SigningKey::from_bytes(&key_bytes);
-                    let sig = signing_key.sign(data);
-                    sig.to_bytes().to_vec()
-                }
-                alg => {
-                    return Err(WscdError::Unsupported {
-                        plugin: "softkey".to_string(),
-                        op: format!("sign with algorithm {alg}"),
-                    });
-                }
-            }
+            SoftSigningKey::load(stored)?.sign(data)
         };
 
         progress.on_progress(OperationProgress::Complete).await;
@@ -456,17 +492,11 @@ impl WscdPlugin for SoftkeyPlugin {
         Ok(state
             .keys
             .values()
-            .map(|k| {
-                let algorithm = match k.algorithm.as_str() {
-                    "EdDSA" => Algorithm::EdDSA,
-                    _ => Algorithm::ES256,
-                };
-                KeyInfo {
-                    kid: KeyId(k.kid.clone()),
-                    algorithm,
-                    plugin_id: "softkey".to_string(),
-                    created_at: k.created_at,
-                }
+            .map(|k| KeyInfo {
+                kid: KeyId(k.kid.clone()),
+                algorithm: k.algorithm,
+                plugin_id: "softkey".to_string(),
+                created_at: k.created_at,
             })
             .collect())
     }
@@ -503,32 +533,7 @@ impl WscdPlugin for SoftkeyPlugin {
                 kid: kid.to_string(),
             })?;
 
-        match stored.algorithm.as_str() {
-            "ES256" => {
-                let signing_key = Self::load_p256_signing_key(stored)?;
-                let public_key = signing_key.verifying_key();
-                Self::public_key_jwk_p256(public_key)
-            }
-            "EdDSA" => {
-                let scalar_bytes = Base64UrlUnpadded::decode_vec(&stored.d)
-                    .map_err(|e| WscdError::Crypto(e.to_string()))?;
-                let key_bytes: [u8; 32] = scalar_bytes
-                    .try_into()
-                    .map_err(|_| WscdError::Crypto("invalid Ed25519 key length".into()))?;
-                let signing_key = Ed25519SigningKey::from_bytes(&key_bytes);
-                let public_bytes = signing_key.verifying_key().to_bytes();
-                let x = Base64UrlUnpadded::encode_string(&public_bytes);
-                Ok(serde_json::json!({
-                    "kty": "OKP",
-                    "crv": "Ed25519",
-                    "x": x,
-                }))
-            }
-            alg => Err(WscdError::Unsupported {
-                plugin: "softkey".to_string(),
-                op: format!("export_public_key for algorithm {alg}"),
-            }),
-        }
+        SoftSigningKey::load(stored)?.public_jwk()
     }
 
     fn supports_import(&self) -> bool {
@@ -601,7 +606,7 @@ impl WscdPlugin for SoftkeyPlugin {
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<RegistrationOutcome> {
-        let generated = self.generate_key(Algorithm::ES256, auth, progress).await?;
+        let generated = self.generate_key(request.algorithm, auth, progress).await?;
         let now = Self::now_unix();
         let mut lifecycle = self.lock_lifecycle();
         Ok(crate::plugins::register_lifecycle_context(
@@ -640,7 +645,7 @@ impl WscdPlugin for SoftkeyPlugin {
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<RotationOutcome> {
-        let generated = self.generate_key(Algorithm::ES256, auth, progress).await?;
+        let generated = self.generate_key(request.algorithm, auth, progress).await?;
         let now = Self::now_unix();
         let mut lifecycle = self.lock_lifecycle();
         let ctx = crate::plugins::rotate_lifecycle_push_key(
@@ -826,7 +831,7 @@ mod container_persistence_tests {
         ExportedContainer {
             keys: vec![StoredKey {
                 kid: "sw-0".to_string(),
-                algorithm: "ES256".to_string(),
+                algorithm: Algorithm::ES256,
                 d: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
                 created_at: 1_700_000_000,
             }],
@@ -994,7 +999,7 @@ mod container_persistence_tests {
     async fn generating_after_import_never_reuses_a_stored_key_id() {
         let stored = |kid: &str| StoredKey {
             kid: kid.to_string(),
-            algorithm: "ES256".to_string(),
+            algorithm: Algorithm::ES256,
             d: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
             created_at: 1_700_000_000,
         };

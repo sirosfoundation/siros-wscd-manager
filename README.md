@@ -28,7 +28,7 @@ Pluggable WSCD (Wallet Secure Cryptographic Device) manager for the SIROS EUDI w
 
 | Plugin | Backend | Auth | Status |
 | ------ | ------- | ---- | ------ |
-| `softkey` | Software P-256/Ed25519 container (host must JWE-encrypt before persisting) | None | ✅ Implemented |
+| `softkey` | Software P-256/P-384/Ed25519 container (host must JWE-encrypt before persisting) | None | ✅ Implemented |
 | `r2ps` | Remote PKCS#11 HSM via R2PS | OPAQUE / WebAuthn | ✅ Implemented (feature-gated) |
 | `fido2` | Yubico previewSign (CTAP2 rawSign) | FIDO2 | ✅ Implemented |
 
@@ -93,9 +93,10 @@ const mgr = new WscdManagerJs();                 // plugins: ["softkey"]
 mgr.registerFido2();                             // or registerFido2WithState(savedBlob)
 mgr.pluginIds();                                 // ["fido2", "softkey"]
 
-const swKid = await mgr.generateKey();           // softkey (the default)
-const hwKid = await mgr.generateKeyWithPlugin("fido2"); // WebAuthn create(), needs a user gesture
-await mgr.sign(hwKid, data);                     // routed to the plugin that made the key
+const swKid = await mgr.generateKey("ES384");    // softkey (the default): "ES256", "ES384" or "EdDSA"
+const hwKid = await mgr.generateKeyWithPlugin("fido2", "ES256"); // WebAuthn create(), needs a user gesture
+await mgr.keyAlgorithm(swKid);                   // "ES384"
+await mgr.sign(hwKid, data);                     // routed to the plugin that made the key, with its algorithm
 mgr.securityProperties(hwKid).key_storage;       // "hardware"
 
 // Persist both, inside the PRF-sealed private-data container:
@@ -133,7 +134,7 @@ src/
 ├── manager.rs       # WscdManager (key and lifecycle routing)
 └── plugins/
     ├── mod.rs
-    ├── softkey.rs   # SoftkeyPlugin (JWE container, P-256 ECDSA)
+    ├── softkey.rs   # SoftkeyPlugin (JWE container, P-256/P-384 ECDSA, Ed25519)
     └── r2ps.rs      # R2psPlugin (remote PKCS#11 HSM via R2PS protocol)
     └── preview_sign.rs  # PreviewSignPlugin (FIDO2 rawSign / Yubico previewSign)
 ```
@@ -142,7 +143,7 @@ src/
 
 | Feature | Default | Description |
 | ------- | :-----: | ----------- |
-| `plugin-softkey` | ✅ | Software key store (JWE-encrypted P-256 container) |
+| `plugin-softkey` | ✅ | Software key store (JWE-encrypted P-256/P-384/Ed25519 container) |
 | `plugin-r2ps` | | Remote PKCS#11 HSM signing via [r2ps-client](https://github.com/sirosfoundation/r2ps-client) |
 | `plugin-fido2` | | Yubico previewSign / CTAP2 rawSign |
 

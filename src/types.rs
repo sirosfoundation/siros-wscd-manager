@@ -32,10 +32,20 @@ pub struct KeyInfo {
     pub created_at: i64,
 }
 
-/// Supported algorithms.
+/// Signature algorithms a key can be made for.
+///
+/// The algorithm is recorded on each key; nothing in this crate assumes
+/// one from a constant or a byte length. A plugin that cannot serve an
+/// algorithm refuses it with [`crate::error::WscdError::Unsupported`]
+/// rather than making a key for a different one.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Algorithm {
+    /// ECDSA on P-256 with SHA-256 (COSE -7).
     ES256,
+    /// ECDSA on P-384 with SHA-384 (COSE -35). Software keys and the
+    /// Android TEE only: the Apple Secure Enclave, StrongBox and
+    /// previewSign are P-256 only.
+    ES384,
     EdDSA,
     /// Schnorr over BLS12-381 G1, on the curve's standard base point,
     /// SHA-256 challenge, SEC1 nonce encoding — COSE algorithm **-65609**
@@ -47,7 +57,7 @@ pub enum Algorithm {
     /// do BLS12-381**, so a plugin backed by Android Keystore or the iOS
     /// Secure Enclave must reject it rather than substitute a curve.
     ///
-    /// Its signing contract differs from the other two: see
+    /// Its signing contract differs from the others: see
     /// [`Algorithm::signs_prehashed_input`].
     Bls12381G1Schnorr,
 }
@@ -56,9 +66,46 @@ impl Algorithm {
     pub fn as_str(&self) -> &str {
         match self {
             Algorithm::ES256 => "ES256",
+            Algorithm::ES384 => "ES384",
             Algorithm::EdDSA => "EdDSA",
             Algorithm::Bls12381G1Schnorr => "EcsdsaBls12381Bp1Sha256Sec1",
         }
+    }
+
+    /// The algorithm named `name` by [`Self::as_str`], or `None` for a
+    /// name this crate does not know.
+    pub fn from_name(name: &str) -> Option<Self> {
+        [
+            Algorithm::ES256,
+            Algorithm::ES384,
+            Algorithm::EdDSA,
+            Algorithm::Bls12381G1Schnorr,
+        ]
+        .into_iter()
+        .find(|a| a.as_str() == name)
+    }
+
+    /// Checks that `jwk` is a public key of the shape this algorithm uses
+    /// (`kty` and, where the key type has one, `crv`).
+    ///
+    /// Used wherever a public key arrives from outside this crate's own
+    /// code (a host callback, a restored record), so a key on a different
+    /// curve than the one asked for is refused instead of recorded under
+    /// the wrong algorithm.
+    pub fn check_public_jwk(&self, jwk: &serde_json::Value) -> crate::error::Result<()> {
+        let (kty, crv) = match self {
+            Algorithm::ES256 => ("EC", "P-256"),
+            Algorithm::ES384 => ("EC", "P-384"),
+            Algorithm::EdDSA => ("OKP", "Ed25519"),
+            Algorithm::Bls12381G1Schnorr => ("EC", "BLS12381G1"),
+        };
+        if jwk["kty"] != kty || jwk["crv"] != crv {
+            return Err(crate::error::WscdError::Crypto(format!(
+                "{self} needs a {kty} {crv} public key, got kty {} crv {}",
+                jwk["kty"], jwk["crv"]
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -245,6 +292,9 @@ pub struct RegisterLifecycleRequest {
     pub plugin_id: String,
     pub context_id: String,
     pub factor_kind: FactorKind,
+    /// Algorithm of the key the context is registered with. A plugin that
+    /// cannot make a key for it refuses the request.
+    pub algorithm: Algorithm,
 }
 
 /// Request to activate a lifecycle context.
@@ -259,6 +309,8 @@ pub struct ActivateLifecycleRequest {
 pub struct RotateLifecycleRequest {
     pub plugin_id: String,
     pub context_id: String,
+    /// Algorithm of the replacement key.
+    pub algorithm: Algorithm,
 }
 
 /// Request to destroy lifecycle material and bindings for a context.
