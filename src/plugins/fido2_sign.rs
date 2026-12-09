@@ -399,6 +399,20 @@ impl Fido2SignPlugin {
         arkg_kh_and_ctx: Option<(Vec<u8>, Vec<u8>)>,
         client_data_hash: &[u8],
     ) -> Result<WscdGeneratedKey> {
+        // The same check a stored record gets on load: a key whose
+        // coordinates do not fit its algorithm is refused here, rather than
+        // recorded and then failing every later restore.
+        let expected = coordinate_len(key_algorithm).ok_or_else(|| WscdError::Unsupported {
+            plugin: self.id().to_string(),
+            op: format!("store a {key_algorithm} key"),
+        })?;
+        if pub_x.len() != expected || pub_y.len() != expected {
+            return Err(WscdError::Crypto(format!(
+                "authenticator returned {}/{}-octet coordinates for a {key_algorithm} key; expected {expected}",
+                pub_x.len(),
+                pub_y.len(),
+            )));
+        }
         let now = Self::now_unix();
         let has_dedicated_hardware_chain =
             preview_sign_protocol::attestation_object_has_dedicated_hardware_chain(
@@ -1379,6 +1393,36 @@ mod state_persistence_tests {
             CertificationLevel::Unattested,
             "a \"none\"-format attestation object must end up as Unattested"
         );
+    }
+
+    /// A freshly generated key whose coordinates do not fit its algorithm
+    /// is refused before it is stored, so it can never make the exported
+    /// state unloadable.
+    #[test]
+    fn store_generated_key_refuses_coordinates_that_do_not_fit_the_algorithm() {
+        let plugin = Fido2SignPlugin::new(Box::new(UnusedTransport));
+        let result = || preview_sign_protocol::MakeCredentialResult {
+            credential_id: b"cred".to_vec(),
+            generated_key: preview_sign_protocol::GeneratedKey {
+                key_handle: b"kh".to_vec(),
+                public_key_cose: vec![],
+                algorithm: -7,
+                attestation_object: vec![],
+            },
+        };
+        for (algorithm, x, y) in [
+            (Algorithm::ES256, 48, 48),
+            (Algorithm::ES256, 32, 31),
+            (Algorithm::Bls12381G1Schnorr, 32, 32),
+        ] {
+            let err = plugin
+                .store_generated_key(result(), algorithm, vec![1; x], vec![2; y], None, b"cdh")
+                .expect_err("coordinates that do not fit the algorithm");
+            assert!(matches!(err, WscdError::Crypto(_)), "got {err:?}");
+        }
+        assert!(plugin.lock_state().keys.is_empty());
+        let exported = plugin.export_state().unwrap();
+        Fido2SignPlugin::from_state(Box::new(UnusedTransport), &exported).unwrap();
     }
 
     /// A blob exported before `has_dedicated_hardware_chain` existed on the
