@@ -35,8 +35,9 @@ fn to_plain_js_object<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsErr
 /// No-op auth callback for WASM.
 /// In the browser, authentication (biometrics/PIN) is handled at the application
 /// layer before calling into WSCD. The WSCD layer itself doesn\'t need to prompt.
-/// The [`Algorithm`] a JS caller named (`"ES256"`, `"ES384"`, `"EdDSA"`).
-/// An unknown name is an error, never a default.
+/// The [`Algorithm`] a JS caller named (`"ES256"`, `"ES384"`, `"Ed25519"`,
+/// `"Ed448"`, or the legacy `"EdDSA"`). An unknown name is an error, never a
+/// default.
 fn parse_algorithm(name: &str) -> Result<Algorithm, JsError> {
     Algorithm::from_name(name).ok_or_else(|| JsError::new(&format!("unknown algorithm: {name}")))
 }
@@ -85,8 +86,10 @@ impl WscdManagerJs {
     }
 
     /// Generate a new key pair for `algorithm` (a JOSE name: `"ES256"`,
-    /// `"ES384"` or `"EdDSA"`) on the default plugin (softkey). Returns the
-    /// key ID. An unknown name, or one the plugin cannot serve, is an error.
+    /// `"ES384"`, `"Ed25519"`, `"Ed448"`, or the legacy `"EdDSA"`) on the
+    /// default plugin (softkey). Returns the key ID. An unknown name, or one
+    /// the plugin cannot serve (e.g. `"Ed448"`, which has no
+    /// implementation), is an error.
     #[wasm_bindgen(js_name = "generateKey")]
     pub async fn generate_key(&self, algorithm: &str) -> Result<String, JsError> {
         let algorithm = parse_algorithm(algorithm)?;

@@ -38,6 +38,13 @@ pub struct KeyInfo {
 /// one from a constant or a byte length. A plugin that cannot serve an
 /// algorithm refuses it with [`crate::error::WscdError::Unsupported`]
 /// rather than making a key for a different one.
+///
+/// The Edwards-curve names are fully specified (RFC 8037 §3.1: JOSE
+/// `Ed25519` and `Ed448`, with the key's `crv` pinning the curve — in
+/// COSE, `EdDSA` (-8) is restricted to Ed25519 by RFC 9053 §2.2):
+/// per the wmp-core §5.4a algorithm registry, the identifier plus the
+/// key parameters determine the cryptographic operations, and a
+/// polymorphic name that needs the key to name the curve is legacy.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Algorithm {
     /// ECDSA on P-256 with SHA-256 (COSE -7).
@@ -46,7 +53,25 @@ pub enum Algorithm {
     /// Android TEE only: the Apple Secure Enclave, StrongBox and
     /// previewSign are P-256 only.
     ES384,
+    /// **Legacy** polymorphic name that has always meant Ed25519 here
+    /// (an OKP key with `crv` `Ed25519`, RFC 8037 §3.1): wmp-core §5.4a
+    /// calls a curve-less `EdDSA` legacy, and [`Algorithm::Ed25519`] is
+    /// the fully-specified name new callers should use. Kept because
+    /// stored records (a softkey container, a restored plugin state)
+    /// serialize algorithms by these names and must keep loading
+    /// unchanged; it behaves exactly like [`Algorithm::Ed25519`].
     EdDSA,
+    /// Ed25519 (RFC 8037 §3.1: OKP, `crv` `Ed25519`). The
+    /// fully-specified form of [`Algorithm::EdDSA`].
+    Ed25519,
+    /// Ed448 (RFC 8037 §3.1: OKP, `crv` `Ed448`, RFC 8032's Ed448
+    /// variant of EdDSA). Distinct from Ed25519 — the two share no key
+    /// or signature format, so a request for one must never produce a
+    /// key for the other. No plugin in this crate can make an Ed448 key
+    /// yet: every one refuses it with
+    /// [`crate::error::WscdError::Unsupported`] (fail closed), never
+    /// substituting Ed25519.
+    Ed448,
     /// Schnorr over BLS12-381 G1, on the curve's standard base point,
     /// SHA-256 challenge, SEC1 nonce encoding — COSE algorithm **-65609**
     /// (`EcsdsaBls12_381_BP1_Sha256_SEC1`, a placeholder identifier).
@@ -68,6 +93,8 @@ impl Algorithm {
             Algorithm::ES256 => "ES256",
             Algorithm::ES384 => "ES384",
             Algorithm::EdDSA => "EdDSA",
+            Algorithm::Ed25519 => "Ed25519",
+            Algorithm::Ed448 => "Ed448",
             Algorithm::Bls12381G1Schnorr => "EcsdsaBls12381Bp1Sha256Sec1",
         }
     }
@@ -79,6 +106,8 @@ impl Algorithm {
             Algorithm::ES256,
             Algorithm::ES384,
             Algorithm::EdDSA,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
             Algorithm::Bls12381G1Schnorr,
         ]
         .into_iter()
@@ -91,12 +120,16 @@ impl Algorithm {
     /// Used wherever a public key arrives from outside this crate's own
     /// code (a host callback, a restored record), so a key on a different
     /// curve than the one asked for is refused instead of recorded under
-    /// the wrong algorithm.
+    /// the wrong algorithm. [`Algorithm::EdDSA`] and
+    /// [`Algorithm::Ed25519`] are the same key shape (`crv` `Ed25519`);
+    /// [`Algorithm::Ed448`] demands `crv` `Ed448` and refuses an Ed25519
+    /// key, and vice versa.
     pub fn check_public_jwk(&self, jwk: &serde_json::Value) -> crate::error::Result<()> {
         let (kty, crv) = match self {
             Algorithm::ES256 => ("EC", "P-256"),
             Algorithm::ES384 => ("EC", "P-384"),
-            Algorithm::EdDSA => ("OKP", "Ed25519"),
+            Algorithm::EdDSA | Algorithm::Ed25519 => ("OKP", "Ed25519"),
+            Algorithm::Ed448 => ("OKP", "Ed448"),
             Algorithm::Bls12381G1Schnorr => ("EC", "BLS12381G1"),
         };
         if jwk["kty"] != kty || jwk["crv"] != crv {
@@ -107,6 +140,47 @@ impl Algorithm {
         }
         Ok(())
     }
+
+    /// The [`KeyForm`] a public key of this algorithm takes.
+    ///
+    /// The form is implied by the algorithm (an algorithm name always
+    /// knows its key type and curve), but a plugin reports the FORMS it
+    /// holds ([`crate::traits::WscdPlugin::supported_key_forms`]) and a
+    /// key of a not-yet-implemented algorithm (an ML-DSA key, say) still
+    /// has a form, so the mapping lives here rather than being re-derived
+    /// per call site.
+    pub fn key_form(&self) -> KeyForm {
+        match self {
+            Algorithm::ES256 | Algorithm::ES384 | Algorithm::Bls12381G1Schnorr => KeyForm::Ec2,
+            Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 => KeyForm::Okp,
+        }
+    }
+}
+
+/// The *form* of a public key: which JWK/COSE key-type members carry its
+/// material. The vocabulary plugins report
+/// ([`crate::traits::WscdPlugin::supported_key_forms`]) and the
+/// [`crate::ffi::FfiPublicKey`] variants are built from.
+///
+/// A form says nothing about *which* curve or algorithm — it is the
+/// shape, not the name: `Ed25519` and `Ed448` are both [`KeyForm::Okp`],
+/// and every ML-DSA parameter set is [`KeyForm::Akp`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KeyForm {
+    /// Two affine coordinates — JWK `kty` `EC` (`crv`, `x`, `y`; RFC 7518
+    /// §6.2), COSE_Key kty 2 (RFC 9053 §7.1). ES256, ES384 and the BLS
+    /// key binding keys.
+    Ec2,
+    /// Octet key pair — JWK `kty` `OKP` (`crv`, `x`; RFC 8037 §2: an
+    /// Ed448 public key is `crv` `Ed448`, never a bare `x` without one),
+    /// COSE_Key kty 1 (RFC 9053 §7.2). Ed25519, Ed448.
+    Okp,
+    /// Algorithm key pair — JWK `kty` `AKP` (`alg` REQUIRED, `pub`
+    /// REQUIRED; RFC 9964 §3), COSE_Key kty 7 with `pub` at label -1
+    /// (RFC 9964 §3, §8.1.2/§8.1.3). ML-DSA-44/-65/-87; the raw public
+    /// key's meaning is fixed by `alg`, so the two members must travel
+    /// together (RFC 9964 §7.4).
+    Akp,
 }
 
 impl Algorithm {
@@ -575,5 +649,84 @@ mod attestation_chain_tests {
             AttestationChain::default().format,
             AttestationFormat::X509Chain
         );
+    }
+}
+
+#[cfg(test)]
+mod algorithm_tests {
+    use super::*;
+
+    /// Every algorithm's name round-trips through `from_name`, and the
+    /// fully-specified Edwards names exist alongside the legacy one.
+    #[test]
+    fn names_round_trip() {
+        for algorithm in [
+            Algorithm::ES256,
+            Algorithm::ES384,
+            Algorithm::EdDSA,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
+            Algorithm::Bls12381G1Schnorr,
+        ] {
+            assert_eq!(
+                Algorithm::from_name(algorithm.as_str()),
+                Some(algorithm),
+                "{algorithm} must round-trip through its name"
+            );
+        }
+        assert_eq!(Algorithm::Ed25519.as_str(), "Ed25519");
+        assert_eq!(Algorithm::Ed448.as_str(), "Ed448");
+        assert_eq!(Algorithm::from_name("Ed448"), Some(Algorithm::Ed448));
+    }
+
+    /// `check_public_jwk` pins the curve: the fully-specified names and
+    /// the legacy `EdDSA` all demand an OKP `Ed25519` key (they are the
+    /// same key shape), while `Ed448` demands `crv` `Ed448` and refuses
+    /// an Ed25519 key — the two curves must never be conflated.
+    #[test]
+    fn edwards_algorithms_pin_their_curve() {
+        let ed25519 = serde_json::json!({"kty": "OKP", "crv": "Ed25519", "x": "AAAA"});
+        let ed448 = serde_json::json!({"kty": "OKP", "crv": "Ed448", "x": "BBBB"});
+
+        for algorithm in [Algorithm::EdDSA, Algorithm::Ed25519] {
+            assert!(algorithm.check_public_jwk(&ed25519).is_ok());
+            assert!(
+                algorithm.check_public_jwk(&ed448).is_err(),
+                "{algorithm} must not accept an Ed448 key"
+            );
+        }
+        assert!(Algorithm::Ed448.check_public_jwk(&ed448).is_ok());
+        assert!(
+            Algorithm::Ed448.check_public_jwk(&ed25519).is_err(),
+            "Ed448 must not accept an Ed25519 key"
+        );
+    }
+
+    /// `key_form` maps every algorithm to the JWK/COSE key-type shape its
+    /// public key takes — the same mapping the thumbprint and the FFI
+    /// public-key type switch on, asserted here so a new algorithm that
+    /// forgets to pick a form fails loudly.
+    #[test]
+    fn key_form_covers_every_algorithm() {
+        for algorithm in [
+            Algorithm::ES256,
+            Algorithm::ES384,
+            Algorithm::EdDSA,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
+            Algorithm::Bls12381G1Schnorr,
+        ] {
+            let form = algorithm.key_form();
+            assert_eq!(
+                form,
+                match algorithm {
+                    Algorithm::ES256 | Algorithm::ES384 | Algorithm::Bls12381G1Schnorr => {
+                        KeyForm::Ec2
+                    }
+                    Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 => KeyForm::Okp,
+                },
+                "{algorithm} must map to a key form"
+            );
+        }
     }
 }

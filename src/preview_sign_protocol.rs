@@ -256,9 +256,11 @@ pub fn der_signature_to_raw(der: &[u8], algorithm: crate::types::Algorithm) -> R
         Algorithm::ES384 => p384::ecdsa::Signature::from_der(der)
             .map(|sig| sig.to_bytes().to_vec())
             .map_err(|e| invalid(&e)),
-        Algorithm::EdDSA | Algorithm::Bls12381G1Schnorr => Err(WscdError::Crypto(format!(
-            "{algorithm} signatures are not DER-encoded ECDSA"
-        ))),
+        Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 | Algorithm::Bls12381G1Schnorr => {
+            Err(WscdError::Crypto(format!(
+                "{algorithm} signatures are not DER-encoded ECDSA"
+            )))
+        }
     }
 }
 
@@ -360,6 +362,166 @@ pub fn decode_cose_bls12381_g1_public_key(cose_bytes: &[u8]) -> Result<(Vec<u8>,
         coordinate(-2, "x coordinate")?,
         coordinate(-3, "y coordinate")?,
     ))
+}
+
+// ─── Generic COSE_Key decoding (any key form) ─────────────────────────────
+//
+// The decoders above pull one pre-known form out of a COSE_Key. The
+// generic decoder below names the key's form first (COSE `kty`), then
+// reads that form's members, so one entry point — and one FFI type built
+// from it (crate::ffi::FfiPublicKey) — carries every key form this
+// crate's algorithm vocabulary can name: EC2, OKP, AKP.
+
+/// COSE key type identifiers (RFC 9053 §16.1 / RFC 9964 §8.1.2).
+const COSE_KTY_OKP: i64 = 1;
+const COSE_KTY_EC2: i64 = 2;
+const COSE_KTY_AKP: i64 = 7;
+
+/// COSE `crv` identifiers for the OKP curves this crate names (RFC 9053
+/// §16.2: Ed25519 = 6, Ed448 = 7). X25519 (4) / X448 (5) are key
+/// AGREEMENT curves — not signing keys — and are refused.
+const COSE_CRV_ED25519: i64 = 6;
+const COSE_CRV_ED448: i64 = 7;
+
+/// COSE `crv` identifiers for the EC2 curves this crate names: P-256 = 1,
+/// P-384 = 2 (RFC 9053 §16.2), BLS12-381 G1 = 13 and the prototype
+/// placeholder -65601 (see [`decode_cose_bls12381_g1_public_key`]).
+const COSE_CRV_P256: i64 = 1;
+const COSE_CRV_P384: i64 = 2;
+
+/// COSE algorithm identifiers for the AKP algorithms this crate names
+/// (RFC 9964 §8.1.1): ML-DSA-44 = -48, ML-DSA-65 = -49, ML-DSA-87 = -50.
+const COSE_ALG_ML_DSA_44: i64 = -48;
+const COSE_ALG_ML_DSA_65: i64 = -49;
+const COSE_ALG_ML_DSA_87: i64 = -50;
+
+/// A decoded public key in whichever of the three key forms the COSE_Key
+/// names — the crate-internal counterpart of [`crate::ffi::FfiPublicKey`],
+/// kept JWK-named (`crv`, `x`, `y`, `alg`, `pub`) so a consumer can
+/// rebuild the JWK without a mapping table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CosePublicKey {
+    /// COSE kty 2 (RFC 9053 §7.1): `crv`, `x` at -2, `y` at -3.
+    Ec2 { crv: String, x: Vec<u8>, y: Vec<u8> },
+    /// COSE kty 1 (RFC 9053 §7.2, RFC 8037 §2): `crv`, `x` at -2.
+    Okp { crv: String, x: Vec<u8> },
+    /// COSE kty 7 (RFC 9964 §3, §8.1.3): `alg` REQUIRED at 3, `pub`
+    /// REQUIRED at -1. `pub` is raw bytes whose meaning only `alg`
+    /// fixes — the two members must travel together (RFC 9964 §7.4), so
+    /// a key stating no `alg` is refused, not guessed.
+    Akp { alg: String, pub_bytes: Vec<u8> },
+}
+
+/// Decode a COSE_Key into whichever key form it names — EC2, OKP or AKP —
+/// checking that every required member of that form is present and
+/// naming the curve/algorithm in this crate's own vocabulary (JWK `crv`
+/// / JOSE `alg` names).
+///
+/// This generalizes [`decode_cose_ec2_public_key`] (which stays: its
+/// (x, y) shape is what the previewSign plugin itself consumes) the same
+/// way [`crate::types::KeyForm`] generalizes "is this an EC key": the
+/// form is read from the COSE `kty` member, then the members that form
+/// requires. A `kty` (or, within a known `kty`, a `crv`/`alg`) this
+/// crate cannot name is refused — fail closed, never decoded as a
+/// different form or curve.
+pub fn decode_cose_public_key(cose_bytes: &[u8]) -> Result<CosePublicKey> {
+    let value: Value = ciborium::de::from_reader(cose_bytes)
+        .map_err(|e| WscdError::Crypto(format!("invalid COSE key CBOR: {e}")))?;
+    let map = value
+        .as_map()
+        .ok_or_else(|| WscdError::Crypto("COSE key is not a CBOR map".into()))?;
+
+    let kty = get_value_by_int(map, 1)
+        .and_then(|v| v.as_integer())
+        .and_then(|i| i64::try_from(i).ok())
+        .ok_or_else(|| WscdError::Crypto("COSE key has no key type (label 1)".into()))?;
+
+    let crv_name = |accepted: &[(i64, &str)]| -> Result<String> {
+        let crv = get_value_by_int(map, -1)
+            .and_then(|v| v.as_integer())
+            .and_then(|i| i64::try_from(i).ok())
+            .ok_or_else(|| WscdError::Crypto("COSE key has no curve (label -1)".into()))?;
+        let name = accepted
+            .iter()
+            .find(|(id, _)| *id == crv)
+            .map(|(_, name)| *name)
+            .ok_or_else(|| {
+                WscdError::Crypto(format!(
+                    "COSE key states curve {crv}, which this crate cannot name"
+                ))
+            })?;
+        Ok(name.to_string())
+    };
+
+    let bytes_at = |label: i64, name: &str| -> Result<Vec<u8>> {
+        let b = get_value_by_int(map, label)
+            .and_then(|v| v.as_bytes())
+            .ok_or_else(|| WscdError::Crypto(format!("COSE key has no {name} (label {label})")))?;
+        if b.is_empty() {
+            return Err(WscdError::Crypto(format!(
+                "COSE key {name} must not be empty"
+            )));
+        }
+        Ok(b.clone())
+    };
+
+    match kty {
+        COSE_KTY_EC2 => {
+            let x = bytes_at(-2, "x coordinate")?;
+            let y = bytes_at(-3, "y coordinate")?;
+            if x.len() != y.len() {
+                return Err(WscdError::Crypto(format!(
+                    "COSE key x/y coordinate length mismatch: x={} y={}",
+                    x.len(),
+                    y.len()
+                )));
+            }
+            Ok(CosePublicKey::Ec2 {
+                crv: crv_name(&[
+                    (COSE_CRV_P256, "P-256"),
+                    (COSE_CRV_P384, "P-384"),
+                    (COSE_CRV_BLS12_381_G1, "BLS12381G1"),
+                    (COSE_CRV_BLS12_381_G1_PLACEHOLDER, "BLS12381G1"),
+                ])?,
+                x,
+                y,
+            })
+        }
+        COSE_KTY_OKP => Ok(CosePublicKey::Okp {
+            crv: crv_name(&[(COSE_CRV_ED25519, "Ed25519"), (COSE_CRV_ED448, "Ed448")])?,
+            x: bytes_at(-2, "x coordinate")?,
+        }),
+        COSE_KTY_AKP => {
+            // RFC 9964 §3: `alg` is REQUIRED for an AKP key, and `pub`'s
+            // raw bytes only mean something under a named algorithm.
+            let alg = get_value_by_int(map, 3)
+                .and_then(|v| v.as_integer())
+                .and_then(|i| i64::try_from(i).ok())
+                .ok_or_else(|| {
+                    WscdError::Crypto(
+                        "AKP COSE key states no algorithm (label 3, REQUIRED by RFC 9964 §3)"
+                            .into(),
+                    )
+                })?;
+            let alg = match alg {
+                COSE_ALG_ML_DSA_44 => "ML-DSA-44",
+                COSE_ALG_ML_DSA_65 => "ML-DSA-65",
+                COSE_ALG_ML_DSA_87 => "ML-DSA-87",
+                other => {
+                    return Err(WscdError::Crypto(format!(
+                        "AKP COSE key states algorithm {other}, which this crate cannot name"
+                    )))
+                }
+            };
+            Ok(CosePublicKey::Akp {
+                alg: alg.to_string(),
+                pub_bytes: bytes_at(-1, "pub")?,
+            })
+        }
+        other => Err(WscdError::Crypto(format!(
+            "COSE key states kty {other}, which this crate cannot name"
+        ))),
+    }
 }
 
 /// Validates a Schnorr-over-G1 signature's shape.
@@ -1378,6 +1540,145 @@ mod tests {
         assert!(decode_cose_ec2_public_key(&buf).is_err());
     }
 
+    /// Serializes a COSE_Key map, in CTAP2's canonical key order.
+    fn cose_key(entries: Vec<(i64, Value)>) -> Vec<u8> {
+        let value = Value::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| (Value::Integer(k.into()), v))
+                .collect(),
+        );
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&value, &mut buf).unwrap();
+        buf
+    }
+
+    #[test]
+    fn decodes_each_key_form_from_cose() {
+        // EC2, on each curve this crate names (P-256, P-384, BLS12-381 G1
+        // — plus its prototype placeholder, which the dedicated BLS
+        // decoder also accepts).
+        for (crv, name) in [
+            (1, "P-256"),
+            (2, "P-384"),
+            (13, "BLS12381G1"),
+            (-65601, "BLS12381G1"),
+        ] {
+            let bytes = cose_key(vec![
+                (1, Value::Integer(2.into())),
+                (-1, Value::Integer(crv.into())),
+                (-2, Value::Bytes(vec![1u8; 32])),
+                (-3, Value::Bytes(vec![2u8; 32])),
+            ]);
+            match decode_cose_public_key(&bytes).unwrap() {
+                CosePublicKey::Ec2 { crv, x, y } => {
+                    assert_eq!(crv, name);
+                    assert_eq!(x, vec![1u8; 32]);
+                    assert_eq!(y, vec![2u8; 32]);
+                }
+                other => panic!("EC2 curve {crv} decoded as {other:?}"),
+            }
+        }
+
+        // OKP: Ed25519 (crv 6) and Ed448 (crv 7) — RFC 8037 §2/§3.1, one
+        // `x` member, no `y`.
+        for (crv, name) in [(6, "Ed25519"), (7, "Ed448")] {
+            let bytes = cose_key(vec![
+                (1, Value::Integer(1.into())),
+                (-1, Value::Integer(crv.into())),
+                (-2, Value::Bytes(vec![3u8; 57])),
+            ]);
+            match decode_cose_public_key(&bytes).unwrap() {
+                CosePublicKey::Okp { crv, x } => {
+                    assert_eq!(crv, name);
+                    assert_eq!(x, vec![3u8; 57]);
+                }
+                other => panic!("OKP curve {crv} decoded as {other:?}"),
+            }
+        }
+
+        // AKP (kty 7): ML-DSA-44/-65/-87 (COSE -48/-49/-50, RFC 9964
+        // §8.1.1) with `pub` at -1. Synthetic `pub` bytes suffice — the
+        // decoder reads members, it does not validate the key.
+        for (alg, name) in [(-48, "ML-DSA-44"), (-49, "ML-DSA-65"), (-50, "ML-DSA-87")] {
+            let bytes = cose_key(vec![
+                (1, Value::Integer(7.into())),
+                (3, Value::Integer(alg.into())),
+                (-1, Value::Bytes(vec![4u8; 42])),
+            ]);
+            match decode_cose_public_key(&bytes).unwrap() {
+                CosePublicKey::Akp { alg, pub_bytes } => {
+                    assert_eq!(alg, name);
+                    assert_eq!(pub_bytes, vec![4u8; 42]);
+                }
+                other => panic!("AKP alg {alg} decoded as {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn generic_decode_fails_closed_on_unnameable_keys() {
+        // No kty at all.
+        assert!(decode_cose_public_key(&cose_key(vec![(-2, Value::Bytes(vec![1u8]))])).is_err());
+        // A kty this crate cannot name (octet keys, kty 4 — and
+        // previewSign's ARKG-pub, kty -65537, which is not a public key).
+        for kty in [4, -65537] {
+            let bytes = cose_key(vec![(1, Value::Integer(kty.into()))]);
+            assert!(
+                decode_cose_public_key(&bytes).is_err(),
+                "kty {kty} must be refused"
+            );
+        }
+        // EC2 on a curve this crate cannot name (P-521, crv 3).
+        let p521 = cose_key(vec![
+            (1, Value::Integer(2.into())),
+            (-1, Value::Integer(3.into())),
+            (-2, Value::Bytes(vec![1u8; 66])),
+            (-3, Value::Bytes(vec![2u8; 66])),
+        ]);
+        assert!(decode_cose_public_key(&p521).is_err());
+        // OKP on a key-AGREEMENT curve (X25519, crv 4; X448, crv 5): not
+        // signing keys, so this crate cannot name them.
+        for crv in [4, 5] {
+            let bytes = cose_key(vec![
+                (1, Value::Integer(1.into())),
+                (-1, Value::Integer(crv.into())),
+                (-2, Value::Bytes(vec![1u8; 32])),
+            ]);
+            assert!(
+                decode_cose_public_key(&bytes).is_err(),
+                "OKP crv {crv} must be refused"
+            );
+        }
+        // AKP with no `alg`: REQUIRED (RFC 9964 §3) — `pub` alone would
+        // be raw bytes of unknown meaning (RFC 9964 §7.4).
+        let no_alg = cose_key(vec![
+            (1, Value::Integer(7.into())),
+            (-1, Value::Bytes(vec![4u8; 42])),
+        ]);
+        assert!(decode_cose_public_key(&no_alg).is_err());
+        // AKP with an `alg` this crate cannot name (some future
+        // algorithm registered after RFC 9964's three).
+        let unknown_alg = cose_key(vec![
+            (1, Value::Integer(7.into())),
+            (3, Value::Integer((-51).into())),
+            (-1, Value::Bytes(vec![4u8; 42])),
+        ]);
+        assert!(decode_cose_public_key(&unknown_alg).is_err());
+        // Missing/empty members within a known form.
+        let okp_no_x = cose_key(vec![
+            (1, Value::Integer(1.into())),
+            (-1, Value::Integer(6.into())),
+        ]);
+        assert!(decode_cose_public_key(&okp_no_x).is_err());
+        let akp_empty_pub = cose_key(vec![
+            (1, Value::Integer(7.into())),
+            (3, Value::Integer((-49).into())),
+            (-1, Value::Bytes(Vec::new())),
+        ]);
+        assert!(decode_cose_public_key(&akp_empty_pub).is_err());
+    }
+
     #[test]
     fn rejects_empty_coordinate() {
         let bytes = cose_ec2_key(&[], &[2u8; 32]);
@@ -1489,7 +1790,12 @@ mod tests {
 
         // A non-ECDSA algorithm has no DER form to convert.
         let sig: p384::ecdsa::Signature = key.sign(b"x");
-        for alg in [Algorithm::EdDSA, Algorithm::Bls12381G1Schnorr] {
+        for alg in [
+            Algorithm::EdDSA,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
+            Algorithm::Bls12381G1Schnorr,
+        ] {
             assert!(der_signature_to_raw(sig.to_der().as_bytes(), alg).is_err());
         }
     }

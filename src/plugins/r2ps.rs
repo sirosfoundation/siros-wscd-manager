@@ -28,7 +28,7 @@ use crate::traits::WscdPlugin;
 use crate::types::{
     ActivateLifecycleRequest, ActivationOutcome, Algorithm, AttestationChain, AuthMethod,
     CertificationLevel, DestroyLifecycleRequest, DestroyMode, DestructionOutcome, FactorKind,
-    GeneratedKey, KeyId, KeyInfo, KeyStorageType, LifecycleState, OperationProgress,
+    GeneratedKey, KeyForm, KeyId, KeyInfo, KeyStorageType, LifecycleState, OperationProgress,
     RegisterLifecycleRequest, RegistrationOutcome, RotateLifecycleRequest, RotationOutcome, Secret,
     SecurityProperties, Signature,
 };
@@ -467,6 +467,12 @@ where
             "webauthn" => AuthMethod::WebAuthn,
             _ => AuthMethod::Opaque,
         }
+    }
+
+    fn supported_key_forms(&self) -> Vec<KeyForm> {
+        // P-256 only until r2ps-client and go-r2ps-service can generate
+        // on other curves (see `require_supported`).
+        vec![KeyForm::Ec2]
     }
 
     async fn generate_key(
@@ -1194,6 +1200,8 @@ mod offline_tests {
         for algorithm in [
             Algorithm::ES384,
             Algorithm::EdDSA,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
             Algorithm::Bls12381G1Schnorr,
         ] {
             let err = plugin

@@ -115,6 +115,9 @@ num-bigint = { version = "0.5", optional = true }
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
 hex = "0.4"
+# Verify softkey's Ed25519 output against the same implementation the
+# plugin signs with (already in the dependency graph).
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 
 [build-dependencies]
 uniffi = { version = "0.32", features = ["build"] }

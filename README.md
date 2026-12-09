@@ -93,7 +93,7 @@ const mgr = new WscdManagerJs();                 // plugins: ["softkey"]
 mgr.registerFido2();                             // or registerFido2WithState(savedBlob)
 mgr.pluginIds();                                 // ["fido2", "softkey"]
 
-const swKid = await mgr.generateKey("ES384");    // softkey (the default): "ES256", "ES384" or "EdDSA"
+const swKid = await mgr.generateKey("ES384");    // softkey (the default): "ES256", "ES384", "Ed25519" or the legacy "EdDSA"
 const hwKid = await mgr.generateKeyWithPlugin("fido2", "ES256"); // WebAuthn create(), needs a user gesture
 await mgr.keyAlgorithm(swKid);                   // "ES384"
 await mgr.sign(hwKid, data);                     // routed to the plugin that made the key, with its algorithm

@@ -183,9 +183,21 @@ pub(crate) fn jwk_thumbprint(jwk: &serde_json::Value) -> crate::error::Result<St
     // order, with no whitespace. Built by hand: serde_json's map may or may
     // not preserve insertion order depending on features pulled in by other
     // crates, and canonical form must not depend on that.
+    //
+    // The member sets, per key type:
+    // - EC: `crv`, `kty`, `x`, `y` (RFC 7518 §6.2).
+    // - OKP: `crv`, `kty`, `x` (RFC 8037 §2 — an Ed448 key is `crv`
+    //   `Ed448` with the same single `x` member as Ed25519, so one set
+    //   covers both curves).
+    // - AKP: `alg`, `kty`, `pub` (RFC 9964 §6: all three are REQUIRED
+    //   members for an AKP thumbprint, in that lexicographic order —
+    //   `alg` is not optional here the way it is for RSA, because an
+    //   AKP public key is raw bytes whose meaning only `alg` fixes).
+    // - RSA: `e`, `kty`, `n`. oct: `k`, `kty` (RFC 7638 §3.2 examples).
     let members: &[&str] = match kty {
         "EC" => &["crv", "kty", "x", "y"],
         "OKP" => &["crv", "kty", "x"],
+        "AKP" => &["alg", "kty", "pub"],
         "RSA" => &["e", "kty", "n"],
         "oct" => &["k", "kty"],
         other => {
@@ -203,10 +215,23 @@ pub(crate) fn jwk_thumbprint(jwk: &serde_json::Value) -> crate::error::Result<St
             canonical.push(',');
         }
         // Member names and values are base64url / curve names / key types:
-        // plain JSON strings with nothing to escape.
-        canonical.push_str(&serde_json::to_string(name).expect("string"));
+        // plain JSON strings with nothing to escape. Both serializations
+        // are reported as errors rather than unwrapped: this is library
+        // code, and a serializer failure (however unreachable for a
+        // `&str`) must surface, not panic.
+        let (serialized_name, serialized_value) =
+            (serde_json::to_string(name), serde_json::to_string(value));
+        let (serialized_name, serialized_value) = match (serialized_name, serialized_value) {
+            (Ok(n), Ok(v)) => (n, v),
+            _ => {
+                return Err(crate::error::WscdError::Plugin(format!(
+                    "cannot canonically serialize the {name} member of a {kty} JWK"
+                )))
+            }
+        };
+        canonical.push_str(&serialized_name);
         canonical.push(':');
-        canonical.push_str(&serde_json::to_string(value).expect("string"));
+        canonical.push_str(&serialized_value);
     }
     canonical.push('}');
     let digest = Sha256::digest(canonical.as_bytes());
@@ -256,5 +281,59 @@ mod kid_tests {
         );
         assert!(jwk_thumbprint(&serde_json::json!({"crv": "P-256"})).is_err());
         assert!(jwk_thumbprint(&serde_json::json!({"kty": "PQC"})).is_err());
+    }
+
+    /// RFC 9964 §6 / Appendix A.1: the ML-DSA-44 example's `kid` is that
+    /// JWK's AKP thumbprint, byte for byte — over exactly the required
+    /// members `alg`, `kty`, `pub`, in RFC 7638 §3.3's lexicographic
+    /// order (which puts `alg` first, unlike every other key type this
+    /// function handles). The `pub` value is the RFC's own all-zeros-seed
+    /// ML-DSA-44 public key, so this also pins the 1312-octet → 1750-char
+    /// base64url size class.
+    #[test]
+    fn matches_the_rfc_9964_akp_example() {
+        let pub_ = "unH59k4RuutY-pxvu24U5h8YZD2rSVtHU5qRZsoBmBMcRPgmu9VuNOVdteXi1zNIXjnqJg_GAAxepLqA00Vc3lO0bzRIKu39VFD8Lhuk8l0V-cFEJC-zm7UihxiQMMUEmOFxe3x1ixkKZ0jqmqP3rKryx8tSbtcXyfea64QhT6XNje2SoMP6FViBDxLHBQo2dwjRls0k5a-XSQSu2OTOiHLoaWsLe8pQ5FLNfTDqmkrawDEdZyxr3oSWJAsHQxRjcIiVzZuvwxYy1zl2STiP2vy_fTBaPemkleynQzqPg7oPCyXEE8bjnJbrfWkbNNN8438e6tHPIX4l7zTuzz98YPhLjt_d6EBdT4MldsYe-Y4KLyjaGHcAlTkk9oa5RhRwW89T0z_t1DSO3dvfKLUGXh8gd1BD6Fz5MfgpF5NjoafnQEqDjsAAhrCXY4b-Y3yYJEdX4_dp3dRGdHG_rWcPmgX4JG7lCnser4f8QGnDriqiAzJYEXeS8LzUngg_0bx0lqv_KcyU5IaLISFO0xZSU5mmEPvdSoDnyAcV8pV44qhLtAvd29n0ehG259oRihtljTWeiu9V60a1N2tbZVl5mEqSK-6_xZvNYA1TCdzNctvweH24unV7U3wer9XA9Q6kvJWDVJ4oKaQsKMrCSMlteBJMRxWbGK7ddUq6F7GdQw-3j2M-qdJvVKm9UPjY9rc1lPgol25-oJxTu7nxGlbJUH-4m5pevAN6NyZ6lfhbjWTKlxkrEKZvQXs_Yf6cpXEwpI_ZJeriq1UC1XHIpRkDwdOY9MH3an4RdDl2r9vGl_IwlKPNdh_5aF3jLgn7PCit1FNJAwC8fIncAXgAlgcXIpRXdfJk4bBiO89GGccSyDh2EgXYdpG3XvNgGWy7npuSoNTE7WIyblAk13UQuO4sdCbMIuriCdyfE73mvwj15xgb07RZRQtFGlFTmnFcIdZ90zDrWXDbANntv7KCKwNvoTuv64bY3HiGbj-NQ-U9eMylWVpvr4hrXcES8c9K3PqHWADZC0iIOvlzFv4VBoc_wVflcOrL_SIoaNFCNBAZZq-2v5lAgpJTqVOtqJ_HVraoSfcKy5g45p-qULunXj6Jwq21fobQiKubBKKOZwcJFyJD7F4ACKXOrz-HIvSHMCWW_9dVrRuCpJw0s0aVFbRqopDNhu446nqb4_EDYQM1tTHMozPd_jKxRRD0sH75X8ZoToxFSpLBDbtdWcenxj-zBf6IGWfZnmaetjKEBYJWC7QDQx1A91pJVJCEgieCkoIfTqkeQuePpIyu48g2FG3P1zjRF-kumhUTfSjo5qS0YiZQy0E1BMs6M11EvuxXRsHClLHoy5nLYI2Sj4zjVjYyxSHyPRPGGo9hwB34yWxzYNtPPGiqXS_dNCpi_zRZwRY4lCGrQ-hYTEWIK1Dm5OlttvC4_eiQ1dv63NiGkLRJ5kJA3bICN0fzCDY-MBqnd1cWn8YVBijVkgtaoascjL9EywDgJdeHnXK0eeOvUxHHhXJVkNqcibn8O4RQdpVU60TSA-uiu675ytIjcBHC6kTv8A8pmkj_4oypPd-F92YIJC741swkYQoeIHj8rE-ThcMUkF7KqC5VORbZTRp8HsZSqgiJcIPaouuxd1-8Rxrid3fXkE6p8bkrysPYoxWEJgh7ZFsRCPDWX-yTeJwFN0PKFP1j0F6YtlLfK5wv-c4F8ZQHA_-yc_gODicy7KmWDZgbTP07e7gEWzw4MFRrndjbDQ";
+        assert_eq!(pub_.len(), 1750);
+        let jwk = serde_json::json!({
+            "kty": "AKP",
+            "alg": "ML-DSA-44",
+            "pub": pub_,
+            "use": "sig",
+        });
+        assert_eq!(
+            jwk_thumbprint(&jwk).unwrap(),
+            "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o"
+        );
+    }
+
+    /// AKP thumbprint member behavior, with synthetic `pub` bytes — the
+    /// thumbprint needs only the JWK members, not a real ML-DSA key.
+    /// `alg` is a REQUIRED member for AKP (RFC 9964 §3), unlike RSA where
+    /// it is optional: a missing `alg` or `pub` must be an error, and
+    /// neither `kid`/`use` nor input order may matter.
+    #[test]
+    fn akp_thumbprint_requires_alg_and_pub_and_ignores_optional_members() {
+        let a = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAA"});
+        let b = serde_json::json!({
+            "pub": "AAAA", "kid": "old", "use": "sig", "alg": "ML-DSA-65", "kty": "AKP"
+        });
+        assert_eq!(jwk_thumbprint(&a).unwrap(), jwk_thumbprint(&b).unwrap());
+        assert_eq!(jwk_thumbprint(&a).unwrap().len(), 43);
+
+        // A different `pub` — or a different `alg` over the same `pub`,
+        // which RFC 9964 §7.4 warns about — is a different key.
+        let other_pub = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-65", "pub": "AAAB"});
+        assert_ne!(
+            jwk_thumbprint(&a).unwrap(),
+            jwk_thumbprint(&other_pub).unwrap()
+        );
+        let other_alg = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA"});
+        assert_ne!(
+            jwk_thumbprint(&a).unwrap(),
+            jwk_thumbprint(&other_alg).unwrap()
+        );
+
+        assert!(jwk_thumbprint(&serde_json::json!({"kty": "AKP", "pub": "AAAA"})).is_err());
+        assert!(jwk_thumbprint(&serde_json::json!({"kty": "AKP", "alg": "ML-DSA-65"})).is_err());
     }
 }

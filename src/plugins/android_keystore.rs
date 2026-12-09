@@ -9,8 +9,8 @@ use crate::error::{Result, WscdError};
 use crate::traits::WscdPlugin;
 use crate::types::{
     Algorithm, AndroidKeystoreSecurityLevel, AttestationChain, AttestationFormat, AuthMethod,
-    CertificationLevel, GeneratedKey, KeyId, KeyInfo, OperationProgress, SecurityProperties,
-    Signature,
+    CertificationLevel, GeneratedKey, KeyForm, KeyId, KeyInfo, OperationProgress,
+    SecurityProperties, Signature,
 };
 
 /// This plugin's fixed id — the one WIA's instance-key provisioning must
@@ -490,6 +490,12 @@ impl WscdPlugin for AndroidKeystorePlugin {
         // implementation (see `AndroidKeystoreCallback`'s doc comment) -
         // this plugin never itself drives a PIN or WebAuthn ceremony.
         AuthMethod::None
+    }
+
+    fn supported_key_forms(&self) -> Vec<KeyForm> {
+        // ES256/ES384 today (`supported`): the Keystore's own EC key
+        // generation, StrongBox and TEE alike, is two-coordinate EC.
+        vec![KeyForm::Ec2]
     }
 
     async fn generate_key(
@@ -1245,7 +1251,12 @@ mod tests {
     async fn algorithms_other_than_es256_and_es384_are_refused() {
         let fake = std::sync::Arc::new(FakeCallback::new(true));
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
-        for algorithm in [Algorithm::EdDSA, Algorithm::Bls12381G1Schnorr] {
+        for algorithm in [
+            Algorithm::EdDSA,
+            Algorithm::Ed25519,
+            Algorithm::Ed448,
+            Algorithm::Bls12381G1Schnorr,
+        ] {
             let err = plugin
                 .generate_key(algorithm, &NoAuth, &NoopProgress)
                 .await

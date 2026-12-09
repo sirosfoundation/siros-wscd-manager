@@ -244,3 +244,37 @@ async fn an_unknown_algorithm_name_is_an_error_not_a_default() {
     }
     assert!(mgr.key_algorithm_name("no-such-key").await.is_err());
 }
+
+/// The fully-specified `Ed25519` name generates, signs and survives a
+/// container import like any other algorithm; `Ed448` — a KNOWN name no
+/// plugin can serve — is refused by the plugin's own `Unsupported`, not
+/// "unknown algorithm" and not silently made as an Ed25519 key.
+#[wasm_bindgen_test]
+async fn ed25519_is_served_and_ed448_is_refused_by_name() {
+    let mgr1 = WscdManagerJs::new().expect("construct manager 1");
+    let kid = mgr1.generate_key("Ed25519").await.expect("Ed25519 key");
+
+    let jwk = mgr1.export_public_key(&kid).await.unwrap();
+    assert_eq!(get_str(&jwk, "kty"), "OKP");
+    assert_eq!(get_str(&jwk, "crv"), "Ed25519");
+
+    let sig = mgr1.sign(&kid, b"data").await.expect("sign");
+    assert_eq!(sig.len(), 64, "Ed25519 signature length");
+
+    let mgr2 = WscdManagerJs::new().expect("construct manager 2");
+    mgr2.import_container(&mgr1.export_container().unwrap())
+        .expect("import container");
+    for mgr in [&mgr1, &mgr2] {
+        assert_eq!(mgr.key_algorithm_name(&kid).await.unwrap(), "Ed25519");
+    }
+
+    let err = mgr1
+        .generate_key("Ed448")
+        .await
+        .expect_err("no plugin can make an Ed448 key");
+    let msg = format!("{:?}", JsValue::from(err));
+    assert!(
+        msg.contains("Ed448") && !msg.contains("unknown algorithm"),
+        "Ed448 is a known name refused by the plugin: {msg}"
+    );
+}
