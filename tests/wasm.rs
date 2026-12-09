@@ -204,3 +204,43 @@ fn fido2_state_round_trips_through_export_and_register_with_state() {
     let garbage = mgr2.register_fido2_with_state(b"not a state blob");
     assert!(garbage.is_err(), "a corrupt blob is an error, not a panic");
 }
+
+// ─── Algorithms ─────────────────────────────────────────────────────────────
+
+#[wasm_bindgen_test]
+async fn es256_and_es384_keys_report_their_algorithm_across_a_container_import() {
+    let mgr1 = WscdManagerJs::new().expect("construct manager 1");
+    let p256 = mgr1.generate_key("ES256").await.expect("ES256 key");
+    let p384 = mgr1.generate_key("ES384").await.expect("ES384 key");
+
+    let jwk = mgr1.export_public_key(&p384).await.unwrap();
+    assert_eq!(get_str(&jwk, "crv"), "P-384");
+    let jwk = mgr1.export_public_key(&p256).await.unwrap();
+    assert_eq!(get_str(&jwk, "crv"), "P-256");
+
+    let mgr2 = WscdManagerJs::new().expect("construct manager 2");
+    mgr2.import_container(&mgr1.export_container().unwrap())
+        .expect("import container");
+
+    for mgr in [&mgr1, &mgr2] {
+        for (kid, name, len) in [(&p256, "ES256", 64), (&p384, "ES384", 96)] {
+            assert_eq!(mgr.key_algorithm_name(kid).await.unwrap(), name);
+            let sig = mgr.sign(kid, b"data").await.expect("sign");
+            assert_eq!(sig.len(), len, "{name} signature length");
+        }
+    }
+}
+
+#[wasm_bindgen_test]
+async fn an_unknown_algorithm_name_is_an_error_not_a_default() {
+    let mgr = WscdManagerJs::new().expect("construct manager");
+    for name in ["ES999", "es256", ""] {
+        let err = mgr
+            .generate_key(name)
+            .await
+            .expect_err("an unknown algorithm must be refused");
+        let msg = format!("{:?}", JsValue::from(err));
+        assert!(msg.contains("unknown algorithm"), "{name}: {msg}");
+    }
+    assert!(mgr.key_algorithm_name("no-such-key").await.is_err());
+}
