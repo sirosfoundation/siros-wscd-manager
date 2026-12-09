@@ -2804,6 +2804,7 @@ mod apple_se_ffi_tests {
         // `host` (kept alive across both managers) stands in for here.
         let m2 = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".into(),
+            softkey_keys_file: String::new(),
         });
         m2.register_softkey_plugin().unwrap();
         m2.register_apple_secure_enclave_plugin_with_state(Box::new(host), exported)
