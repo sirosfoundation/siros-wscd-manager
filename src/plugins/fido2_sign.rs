@@ -223,7 +223,9 @@ fn coordinate_len(algorithm: Algorithm) -> Option<usize> {
     match algorithm {
         Algorithm::ES256 => Some(P256_COORDINATE_LEN),
         Algorithm::Bls12381G1Schnorr => Some(preview_sign_protocol::BLS12381_G1_COORDINATE_LEN),
-        Algorithm::EdDSA => None,
+        // previewSign makes neither (see `generate_key`), so a record that
+        // names one did not come from this plugin.
+        Algorithm::ES384 | Algorithm::EdDSA => None,
     }
 }
 
@@ -1137,6 +1139,9 @@ mod state_persistence_tests {
             (Algorithm::ES256, 48),
             (Algorithm::Bls12381G1Schnorr, 32),
             (Algorithm::EdDSA, 32),
+            // A P-384 key has 48-octet coordinates like a BLS key; this
+            // plugin never makes one, so it is refused, not read as BLS.
+            (Algorithm::ES384, 48),
         ] {
             let key = stored_key(algorithm, width, -7);
             let err = load_keys(serde_json::json!([key]))
