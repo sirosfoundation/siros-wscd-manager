@@ -1101,9 +1101,22 @@ pub fn parse_make_credential_response(response: &[u8]) -> Result<MakeCredentialR
     // (plugins/fido2_sign.rs's generate_key) knows how to tell those
     // apart and decode each correctly, so no shape validation happens here.
 
+    // The authenticator's own signed previewSign `{3: alg}` output first,
+    // then the key's COSE_Key `alg` label. When neither names an
+    // algorithm the response does not say what this key signs with, so it
+    // is refused: anything filled in here would be recorded as the key's
+    // algorithm without a byte of the response backing it (a P-384 or BLS
+    // key filed as ES256 fails later, at sign time, pointing nowhere near
+    // this parse).
     let algorithm = extract_signed_previewsign_algorithm(auth_data)
         .or(algorithm_from_cose)
-        .unwrap_or(-7);
+        .ok_or_else(|| {
+            WscdError::Crypto(
+                "generated key states no algorithm: neither the signed previewSign extension \
+                 output nor the key's COSE_Key `alg` (label 3) is present"
+                    .into(),
+            )
+        })?;
 
     Ok(MakeCredentialResult {
         credential_id,
@@ -1762,6 +1775,110 @@ mod tests {
         assert_eq!(result.credential_id, b"credential-id-2");
         assert_eq!(result.generated_key.key_handle, b"key-handle-2");
         assert_eq!(result.generated_key.algorithm, ARKG_P256_ESP256);
+    }
+
+    /// A P-256 COSE_Key whose `alg` label (3) is `Some` only when the key
+    /// states one - `None` is a key silent about what it signs with.
+    fn cose_ec2_key_with_alg(alg: Option<i64>) -> Vec<u8> {
+        let mut entries = vec![
+            (Value::Integer(1.into()), Value::Integer(2.into())), // kty: EC2
+        ];
+        if let Some(alg) = alg {
+            entries.push((Value::Integer(3.into()), int_key(alg))); // alg
+        }
+        entries.extend([
+            (Value::Integer((-1).into()), Value::Integer(1.into())), // crv: P-256
+            (Value::Integer((-2).into()), Value::Bytes(vec![1u8; 32])),
+            (Value::Integer((-3).into()), Value::Bytes(vec![2u8; 32])),
+        ]);
+        let mut buf = Vec::new();
+        ciborium::ser::into_writer(&Value::Map(entries), &mut buf).unwrap();
+        buf
+    }
+
+    /// A COSE_Key with no `alg` label (3) at all.
+    fn cose_ec2_key_without_alg() -> Vec<u8> {
+        cose_ec2_key_with_alg(None)
+    }
+
+    /// A wire makeCredential response carrying `cose_key` as the generated
+    /// key's public key and, when `signed_algorithm` is `Some`, that value
+    /// as the previewSign extension's own signed `{3: alg}` output.
+    fn make_credential_response_stating(cose_key: &[u8], signed_algorithm: Option<i64>) -> Vec<u8> {
+        let generated_auth_data = synthetic_attested_auth_data(b"key-handle-3", cose_key, None);
+        let inner_att_obj = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Text("none".into())),
+            (Value::Integer(2.into()), Value::Bytes(generated_auth_data)),
+            (Value::Integer(3.into()), Value::Map(vec![])),
+        ]);
+        let mut inner_bytes = Vec::new();
+        ciborium::ser::into_writer(&inner_att_obj, &mut inner_bytes).unwrap();
+
+        let signed_extensions = signed_algorithm.map(|alg| {
+            Value::Map(vec![(
+                Value::Text("previewSign".into()),
+                Value::Map(vec![(int_key(3), int_key(alg))]),
+            )])
+        });
+        let outer_auth_data =
+            synthetic_attested_auth_data(b"credential-id-3", cose_key, signed_extensions);
+        let outer_att_obj = Value::Map(vec![
+            (Value::Integer(1.into()), Value::Text("none".into())),
+            (Value::Integer(2.into()), Value::Bytes(outer_auth_data)),
+            (Value::Integer(3.into()), Value::Map(vec![])),
+            (Value::Integer(7.into()), Value::Bytes(inner_bytes)),
+        ]);
+
+        let mut response = vec![0x00u8];
+        ciborium::ser::into_writer(&outer_att_obj, &mut response).unwrap();
+        response
+    }
+
+    /// Neither the signed previewSign output nor the generated key's
+    /// COSE_Key states an algorithm: nothing in the response names one, so
+    /// the parse must refuse rather than record ES256 (a signature the
+    /// response never claimed - a P-384 or BLS key would be filed wrong).
+    #[test]
+    fn parse_make_credential_response_refuses_a_key_that_states_no_algorithm() {
+        let response = make_credential_response_stating(&cose_ec2_key_without_alg(), None);
+
+        match parse_make_credential_response(&response)
+            .expect_err("a key that states no algorithm must be refused, not assumed to be ES256")
+        {
+            WscdError::Crypto(message) => assert!(
+                message.contains("algorithm"),
+                "the refusal must name the missing algorithm: {message}"
+            ),
+            other => {
+                panic!("expected the module's malformed-preview WscdError::Crypto, got {other:?}")
+            }
+        }
+    }
+
+    /// A key whose COSE_Key does state an algorithm still reports it -
+    /// ES384 here, not the ES256 the old default would have written.
+    #[test]
+    fn parse_make_credential_response_reports_the_algorithm_the_cose_key_states() {
+        const ES384: i64 = -35;
+        let parsed = parse_make_credential_response(&make_credential_response_stating(
+            &cose_ec2_key_with_alg(Some(ES384)),
+            None,
+        ))
+        .expect("a key stating ES384 must parse");
+        assert_eq!(parsed.generated_key.algorithm, ES384);
+    }
+
+    /// A key whose own COSE_Key says nothing still resolves when the signed
+    /// previewSign extension output states the algorithm.
+    #[test]
+    fn parse_make_credential_response_reports_the_algorithm_the_signed_extension_states() {
+        const ES384: i64 = -35;
+        let parsed = parse_make_credential_response(&make_credential_response_stating(
+            &cose_ec2_key_without_alg(),
+            Some(ES384),
+        ))
+        .expect("the signed extension output states the algorithm");
+        assert_eq!(parsed.generated_key.algorithm, ES384);
     }
 
     #[test]
