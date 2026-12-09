@@ -147,9 +147,15 @@ pub trait Ctap2Transport: Send + Sync {
 #[cfg(feature = "plugin-android-keystore")]
 #[async_trait]
 pub trait AndroidKeystoreCallback: Send + Sync {
-    /// Generates an EC P-256 SIGN key (SHA-256, origin GENERATED) under
+    /// Generates an EC SIGN key for `algorithm` (origin GENERATED) under
     /// `alias`, optionally bound to `attestation_challenge` (Android Key
     /// Attestation), and returns where it was confirmed to land.
+    ///
+    /// `algorithm` decides the curve and digest: `ES256` is secp256r1 with
+    /// SHA-256, `ES384` is secp384r1 with SHA-384. The plugin never asks
+    /// for any other algorithm, and never sets `strong_box` for `ES384`
+    /// (StrongBox is P-256 only). The host must generate exactly the key
+    /// asked for or fail; the plugin checks the public key's curve.
     ///
     /// Returns [`crate::error::WscdError::StrongBoxUnavailable`] specifically
     /// when `strong_box` was requested and this device has none (or cannot
@@ -159,6 +165,7 @@ pub trait AndroidKeystoreCallback: Send + Sync {
     async fn generate(
         &self,
         alias: &str,
+        algorithm: crate::types::Algorithm,
         attestation_challenge: Option<&[u8]>,
         strong_box: bool,
         user_authentication_methods: &[String],
@@ -169,7 +176,8 @@ pub trait AndroidKeystoreCallback: Send + Sync {
     /// none).
     async fn certificate_chain(&self, alias: &str) -> Result<Vec<Vec<u8>>>;
 
-    /// `alias`'s public key, as a JWK (`"kty": "EC", "crv": "P-256", ...`).
+    /// `alias`'s public key, as a JWK (`"kty": "EC"`, `"crv"` matching the
+    /// algorithm it was generated for).
     async fn public_key_jwk(&self, alias: &str) -> Result<serde_json::Value>;
 
     /// Where the Keystore reports `alias` is held right now (StrongBox is
@@ -183,11 +191,18 @@ pub trait AndroidKeystoreCallback: Send + Sync {
     /// `"device_credential"`), or empty if it needs none.
     async fn user_authentication_methods(&self, alias: &str) -> Result<Vec<String>>;
 
-    /// Signs `data` (ECDSA P-256 over SHA-256) with `alias`'s private key,
-    /// raw `r || s` (64 bytes, low `s`). If `alias` requires per-use user
-    /// authentication, the host prompts for it (bound to this exact
-    /// operation) before signing — see this trait's doc comment.
-    async fn sign(&self, alias: &str, data: &[u8]) -> Result<Vec<u8>>;
+    /// Signs `data` with `alias`'s private key, using `algorithm` (the one
+    /// the key was generated for: SHA-256 for `ES256`, SHA-384 for
+    /// `ES384`), and returns raw `r || s` (64 bytes for P-256, 96 for
+    /// P-384). If `alias` requires per-use user authentication, the host
+    /// prompts for it (bound to this exact operation) before signing — see
+    /// this trait's doc comment.
+    async fn sign(
+        &self,
+        alias: &str,
+        algorithm: crate::types::Algorithm,
+        data: &[u8],
+    ) -> Result<Vec<u8>>;
 
     /// Every alias this backend currently holds.
     async fn aliases(&self) -> Result<Vec<String>>;

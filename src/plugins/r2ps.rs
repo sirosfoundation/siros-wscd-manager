@@ -35,6 +35,13 @@ use crate::types::{
 #[cfg(feature = "plugin-r2ps")]
 use crate::webauthn_uvm;
 
+/// The only algorithm R2PS keys use today; see `R2psPlugin::require_supported`.
+#[cfg(feature = "plugin-r2ps")]
+const R2PS_ALGORITHM: Algorithm = Algorithm::ES256;
+/// The curve of [`R2PS_ALGORITHM`], as the R2PS key listing and JWK name it.
+#[cfg(feature = "plugin-r2ps")]
+const R2PS_CURVE: &str = "P-256";
+
 // R2PS plugin — remote PKCS#11 HSM signing via the R2PS protocol.
 //
 // This plugin wraps `r2ps_client::R2psClient` and delegates key
@@ -385,11 +392,24 @@ impl<T: Transport + Send + 'static, P: PakeClient + Send + 'static> R2psPlugin<T
             .map_err(|e| WscdError::Plugin(format!("R2PS sign_with_sad failed: {e}")))
     }
 
+    /// R2PS keys are P-256 only until r2ps-client and go-r2ps-service can
+    /// generate on other curves (r2ps-client#29, go-r2ps-service#37).
+    /// Anything else is refused, never made as a P-256 key.
+    fn require_supported(algorithm: Algorithm, op: &str) -> Result<()> {
+        if algorithm == R2PS_ALGORITHM {
+            return Ok(());
+        }
+        Err(WscdError::Unsupported {
+            plugin: "r2ps".to_string(),
+            op: format!("{op}({algorithm})"),
+        })
+    }
+
     /// Convert r2ps HsmKeyInfo to our KeyInfo.
     fn convert_key_info(info: &HsmKeyInfo) -> KeyInfo {
         KeyInfo {
             kid: KeyId(info.kid.clone()),
-            algorithm: Algorithm::ES256,
+            algorithm: R2PS_ALGORITHM,
             plugin_id: "r2ps".to_string(),
             created_at: info.creation_time,
         }
@@ -420,7 +440,7 @@ impl<T: Transport + Send + 'static, P: PakeClient + Send + 'static> R2psPlugin<T
 
         Ok(serde_json::json!({
             "kty": "EC",
-            "crv": "P-256",
+            "crv": R2PS_CURVE,
             "x": x,
             "y": y,
         }))
@@ -451,10 +471,11 @@ where
 
     async fn generate_key(
         &self,
-        _algorithm: Algorithm,
+        algorithm: Algorithm,
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<GeneratedKey> {
+        Self::require_supported(algorithm, "generate_key")?;
         let _ = auth; // keygen is 1FA — no auth required
         progress
             .on_progress(OperationProgress::Started {
@@ -479,7 +500,7 @@ where
 
             // Get the public key from list_keys
             let keys = raw
-                .list_keys(&["P-256"])
+                .list_keys(&[R2PS_CURVE])
                 .map_err(|e| WscdError::Plugin(format!("R2PS list_keys failed: {e}")))?;
             let key_info =
                 keys.iter()
@@ -660,7 +681,7 @@ where
 
         let mut raw = R2psRawSign::new(&mut client);
         let keys = raw
-            .list_keys(&["P-256"])
+            .list_keys(&[R2PS_CURVE])
             .map_err(|e| WscdError::Plugin(format!("R2PS list_keys failed: {e}")))?;
 
         Ok(keys.iter().map(Self::convert_key_info).collect())
@@ -690,7 +711,7 @@ where
 
         let mut raw = R2psRawSign::new(&mut client);
         let keys = raw
-            .list_keys(&["P-256"])
+            .list_keys(&[R2PS_CURVE])
             .map_err(|e| WscdError::Plugin(format!("R2PS list_keys failed: {e}")))?;
 
         let key_info =
@@ -757,6 +778,7 @@ where
             })
             .await;
 
+        Self::require_supported(request.algorithm, "register_lifecycle")?;
         match request.factor_kind {
             FactorKind::Opaque => {
                 let pin = auth.request_pin(self.id()).await?;
@@ -889,6 +911,7 @@ where
             plugin_id: request.plugin_id.clone(),
             context_id: request.context_id.clone(),
             factor_kind,
+            algorithm: request.algorithm,
         };
         let _ = self.register_lifecycle(&reg_req, auth, progress).await?;
 
@@ -1162,6 +1185,40 @@ mod offline_tests {
         );
     }
 
+    /// R2PS keys are P-256 only until r2ps-client and go-r2ps-service
+    /// support another curve: anything else is refused before the server is
+    /// asked, rather than made as a P-256 key.
+    #[tokio::test]
+    async fn algorithms_other_than_es256_are_refused() {
+        let plugin = plugin(config("opaque", "")).unwrap();
+        for algorithm in [
+            Algorithm::ES384,
+            Algorithm::EdDSA,
+            Algorithm::Bls12381G1Schnorr,
+        ] {
+            let err = plugin
+                .generate_key(algorithm, &StubAuth, &NoopProgress)
+                .await
+                .expect_err("only ES256");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+
+            let err = plugin
+                .register_lifecycle(
+                    &RegisterLifecycleRequest {
+                        plugin_id: "r2ps".into(),
+                        context_id: "ctx".into(),
+                        factor_kind: FactorKind::Opaque,
+                        algorithm,
+                    },
+                    &StubAuth,
+                    &NoopProgress,
+                )
+                .await
+                .expect_err("only ES256");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+        }
+    }
+
     #[tokio::test]
     async fn raw_sign_lifecycle_is_unsupported_and_unknown_contexts_are_not_found() {
         let plugin = plugin(config("opaque", "")).unwrap();
@@ -1172,6 +1229,7 @@ mod offline_tests {
                     plugin_id: "r2ps".into(),
                     context_id: "ctx".into(),
                     factor_kind: FactorKind::RawSign,
+                    algorithm: Algorithm::ES256,
                 },
                 &StubAuth,
                 &NoopProgress,
@@ -1198,6 +1256,7 @@ mod offline_tests {
                     &RotateLifecycleRequest {
                         plugin_id: "r2ps".into(),
                         context_id: "nope".into(),
+                        algorithm: Algorithm::ES256,
                     },
                     &StubAuth,
                     &NoopProgress,

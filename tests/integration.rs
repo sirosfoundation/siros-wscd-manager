@@ -356,6 +356,7 @@ mod tests {
                     plugin_id: "lifecycle".into(),
                     context_id: "ctx-1".into(),
                     factor_kind: FactorKind::Opaque,
+                    algorithm: Algorithm::ES256,
                 },
                 &auth,
                 &progress,
@@ -388,6 +389,7 @@ mod tests {
                 &RotateLifecycleRequest {
                     plugin_id: "lifecycle".into(),
                     context_id: "ctx-1".into(),
+                    algorithm: Algorithm::ES256,
                 },
                 &auth,
                 &progress,
@@ -426,6 +428,7 @@ mod tests {
                     plugin_id: "softkey".into(),
                     context_id: "ctx-softkey".into(),
                     factor_kind: FactorKind::Opaque,
+                    algorithm: Algorithm::ES256,
                 },
                 &auth,
                 &progress,
@@ -2555,6 +2558,7 @@ mod tests {
             async fn generate(
                 &self,
                 alias: &str,
+                _algorithm: Algorithm,
                 _attestation_challenge: Option<&[u8]>,
                 _strong_box: bool,
                 _user_authentication_methods: &[String],
@@ -2580,7 +2584,12 @@ mod tests {
             async fn user_authentication_methods(&self, _alias: &str) -> Result<Vec<String>> {
                 Ok(vec![])
             }
-            async fn sign(&self, _alias: &str, data: &[u8]) -> Result<Vec<u8>> {
+            async fn sign(
+                &self,
+                _alias: &str,
+                _algorithm: Algorithm,
+                data: &[u8],
+            ) -> Result<Vec<u8>> {
                 Ok(data.to_vec())
             }
             async fn aliases(&self) -> Result<Vec<String>> {

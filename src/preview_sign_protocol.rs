@@ -233,8 +233,9 @@ pub fn extract_previewsign_signature(authenticator_data: &[u8]) -> Result<Vec<u8
 
 /// Convert an ECDSA signature from CTAP2's native ASN.1 DER encoding
 /// (`SEQUENCE{INTEGER r, INTEGER s}`, what [`extract_previewsign_signature`]
-/// returns) to the raw, fixed-size `r || s` concatenation JWS ES256
-/// (RFC 7518 §3.4) requires.
+/// returns) to the raw `r || s` concatenation JWS (RFC 7518 §3.4)
+/// requires, each half as wide as `algorithm`'s curve order (64 octets in
+/// all for ES256, 96 for ES384). An algorithm that is not ECDSA is refused.
 ///
 /// Confirmed necessary via live hardware testing: a real YubiKey's
 /// `signByCredential` response signature decoded as an unambiguous DER
@@ -244,10 +245,21 @@ pub fn extract_previewsign_signature(authenticator_data: &[u8]) -> Result<Vec<u8
 /// itself succeeded. The softkey plugin's own `sign()` already returns raw
 /// bytes (`p256::ecdsa::Signature::to_bytes()`'s own format) - this brings
 /// previewSign's output in line with that same contract.
-pub fn der_signature_to_raw(der: &[u8]) -> Result<Vec<u8>> {
-    let sig = p256::ecdsa::Signature::from_der(der)
-        .map_err(|e| WscdError::Crypto(format!("invalid DER signature from authenticator: {e}")))?;
-    Ok(sig.to_bytes().to_vec())
+pub fn der_signature_to_raw(der: &[u8], algorithm: crate::types::Algorithm) -> Result<Vec<u8>> {
+    use crate::types::Algorithm;
+    let invalid =
+        |e: &dyn std::fmt::Display| WscdError::Crypto(format!("invalid DER signature: {e}"));
+    match algorithm {
+        Algorithm::ES256 => p256::ecdsa::Signature::from_der(der)
+            .map(|sig| sig.to_bytes().to_vec())
+            .map_err(|e| invalid(&e)),
+        Algorithm::ES384 => p384::ecdsa::Signature::from_der(der)
+            .map(|sig| sig.to_bytes().to_vec())
+            .map_err(|e| invalid(&e)),
+        Algorithm::EdDSA | Algorithm::Bls12381G1Schnorr => Err(WscdError::Crypto(format!(
+            "{algorithm} signatures are not DER-encoded ECDSA"
+        ))),
+    }
 }
 
 // ─── Native-transport request building / response parsing ────────────────
@@ -1406,7 +1418,7 @@ mod tests {
             "304502205beb9ada92bb062a5980339f7984d1036c45201758414546c52b213f2d811bb8\
              022100ef598e4f6d3d99a42c6a798a6ff8686ee4d50230cdfdca9ced56cdaf287cb8e5",
         );
-        let raw = der_signature_to_raw(&der).unwrap();
+        let raw = der_signature_to_raw(&der, crate::types::Algorithm::ES256).unwrap();
 
         assert_eq!(
             raw.len(),
@@ -1423,7 +1435,33 @@ mod tests {
 
     #[test]
     fn der_signature_to_raw_rejects_garbage() {
-        assert!(der_signature_to_raw(&[0x01, 0x02, 0x03]).is_err());
+        use crate::types::Algorithm;
+        for alg in [Algorithm::ES256, Algorithm::ES384] {
+            assert!(der_signature_to_raw(&[0x01, 0x02, 0x03], alg).is_err());
+        }
+    }
+
+    /// The raw form is as wide as the curve: 96 octets for P-384, with r and
+    /// s each left-padded to 48 even when DER drops their leading zeros.
+    #[test]
+    fn der_signature_to_raw_handles_p384() {
+        use crate::types::Algorithm;
+        use p384::ecdsa::signature::Signer;
+        use p384::elliptic_curve::Generate;
+
+        let key = p384::ecdsa::SigningKey::generate();
+        for i in 0u8..32 {
+            let sig: p384::ecdsa::Signature = key.sign(&[i]);
+            let raw = der_signature_to_raw(sig.to_der().as_bytes(), Algorithm::ES384).unwrap();
+            assert_eq!(raw.len(), 96);
+            assert_eq!(raw, sig.to_bytes().to_vec());
+        }
+
+        // A non-ECDSA algorithm has no DER form to convert.
+        let sig: p384::ecdsa::Signature = key.sign(b"x");
+        for alg in [Algorithm::EdDSA, Algorithm::Bls12381G1Schnorr] {
+            assert!(der_signature_to_raw(sig.to_der().as_bytes(), alg).is_err());
+        }
     }
 
     fn hex_decode(s: &str) -> Vec<u8> {
@@ -2598,6 +2636,6 @@ mod bls_keybind_tests {
             0x30, 0x44, 0x02, 0x20, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
         ];
         assert!(validate_bls12381_schnorr_signature(&der).is_err());
-        assert!(der_signature_to_raw(&[0x5au8; 64]).is_err());
+        assert!(der_signature_to_raw(&[0x5au8; 64], crate::types::Algorithm::ES256).is_err());
     }
 }

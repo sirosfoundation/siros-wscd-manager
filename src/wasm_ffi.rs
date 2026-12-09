@@ -35,6 +35,12 @@ fn to_plain_js_object<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsErr
 /// No-op auth callback for WASM.
 /// In the browser, authentication (biometrics/PIN) is handled at the application
 /// layer before calling into WSCD. The WSCD layer itself doesn\'t need to prompt.
+/// The [`Algorithm`] a JS caller named (`"ES256"`, `"ES384"`, `"EdDSA"`).
+/// An unknown name is an error, never a default.
+fn parse_algorithm(name: &str) -> Result<Algorithm, JsError> {
+    Algorithm::from_name(name).ok_or_else(|| JsError::new(&format!("unknown algorithm: {name}")))
+}
+
 struct WasmNoopAuth;
 
 #[async_trait::async_trait]
@@ -78,38 +84,47 @@ impl WscdManagerJs {
         })
     }
 
-    /// Generate a new P-256 key pair on the default plugin (softkey).
-    /// Returns the key ID.
+    /// Generate a new key pair for `algorithm` (a JOSE name: `"ES256"`,
+    /// `"ES384"` or `"EdDSA"`) on the default plugin (softkey). Returns the
+    /// key ID. An unknown name, or one the plugin cannot serve, is an error.
     #[wasm_bindgen(js_name = "generateKey")]
-    pub async fn generate_key(&self) -> Result<String, JsError> {
+    pub async fn generate_key(&self, algorithm: &str) -> Result<String, JsError> {
+        let algorithm = parse_algorithm(algorithm)?;
         let auth = WasmNoopAuth;
         let progress = NoopProgress;
         let result = self
             .manager
             .borrow_mut()
-            .generate_key(Algorithm::ES256, &auth, &progress)
+            .generate_key(algorithm, &auth, &progress)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(result.kid.0)
     }
 
-    /// Generate a new P-256 key pair on a specific plugin (`"softkey"` or,
-    /// after [`register_fido2`](Self::register_fido2), `"fido2"`). Returns
-    /// the key ID; the manager remembers which plugin backs it, so `sign`,
-    /// `exportPublicKey` and `securityProperties` need only the key ID.
+    /// Generate a new key pair for `algorithm` (see
+    /// [`generate_key`](Self::generate_key)) on a specific plugin
+    /// (`"softkey"` or, after [`register_fido2`](Self::register_fido2),
+    /// `"fido2"`, which makes `"ES256"` keys only). Returns the key ID; the
+    /// manager remembers which plugin backs it, so `sign`, `exportPublicKey`
+    /// and `securityProperties` need only the key ID.
     ///
     /// On `"fido2"` this runs a WebAuthn `navigator.credentials.create()`
     /// ceremony with the previewSign extension, so it must be called from a
     /// user gesture, on a page whose origin the browser accepts as the
     /// relying party.
     #[wasm_bindgen(js_name = "generateKeyWithPlugin")]
-    pub async fn generate_key_with_plugin(&self, plugin_id: &str) -> Result<String, JsError> {
+    pub async fn generate_key_with_plugin(
+        &self,
+        plugin_id: &str,
+        algorithm: &str,
+    ) -> Result<String, JsError> {
+        let algorithm = parse_algorithm(algorithm)?;
         let auth = WasmNoopAuth;
         let progress = NoopProgress;
         let result = self
             .manager
             .borrow_mut()
-            .generate_key_with_plugin(plugin_id, Algorithm::ES256, &auth, &progress)
+            .generate_key_with_plugin(plugin_id, algorithm, &auth, &progress)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(result.kid.0)
@@ -125,19 +140,41 @@ impl WscdManagerJs {
         to_plain_js_object(&ids)
     }
 
-    /// Sign data with the specified key. Returns raw signature bytes.
+    /// Sign data with the specified key, using the algorithm the key was
+    /// made for. Returns raw signature bytes (`r || s` for ECDSA).
     #[wasm_bindgen(js_name = "sign")]
     pub async fn sign(&self, key_id: &str, data: &[u8]) -> Result<Vec<u8>, JsError> {
         let auth = WasmNoopAuth;
         let progress = NoopProgress;
         let kid = KeyId(key_id.to_string());
+        let algorithm = self.key_algorithm(&kid).await?;
         let sig = self
             .manager
             .borrow()
-            .sign(&kid, data, Algorithm::ES256, &auth, &progress)
+            .sign(&kid, data, algorithm, &auth, &progress)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(sig.0)
+    }
+
+    /// The algorithm the key `key_id` was made for, as a JOSE name.
+    #[wasm_bindgen(js_name = "keyAlgorithm")]
+    pub async fn key_algorithm_name(&self, key_id: &str) -> Result<String, JsError> {
+        let algorithm = self.key_algorithm(&KeyId(key_id.to_string())).await?;
+        Ok(algorithm.as_str().to_string())
+    }
+
+    async fn key_algorithm(&self, kid: &KeyId) -> Result<Algorithm, JsError> {
+        let keys = self
+            .manager
+            .borrow()
+            .list_keys()
+            .await
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        keys.into_iter()
+            .find(|k| &k.kid == kid)
+            .map(|k| k.algorithm)
+            .ok_or_else(|| JsError::new(&format!("key not found: {kid}")))
     }
 
     /// List all key IDs.

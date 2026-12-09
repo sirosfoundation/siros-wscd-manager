@@ -25,7 +25,7 @@ fn get_str(obj: &JsValue, key: &str) -> String {
 #[wasm_bindgen_test]
 async fn generate_sign_and_verify_public_key_matches() {
     let mgr = WscdManagerJs::new().expect("construct manager");
-    let kid = mgr.generate_key().await.expect("generate key");
+    let kid = mgr.generate_key("ES256").await.expect("generate key");
 
     let sig = mgr
         .sign(&kid, &[1, 2, 3, 4])
@@ -62,7 +62,7 @@ fn security_properties_reports_software_for_softkey() {
 #[wasm_bindgen_test]
 async fn generate_then_security_properties_reports_software() {
     let mgr = WscdManagerJs::new().expect("construct manager");
-    let kid = mgr.generate_key().await.expect("generate key");
+    let kid = mgr.generate_key("ES256").await.expect("generate key");
 
     let props = mgr
         .security_properties(&kid)
@@ -77,7 +77,7 @@ async fn generate_then_security_properties_reports_software() {
 #[wasm_bindgen_test]
 async fn export_and_import_container_round_trips_keys() {
     let mgr1 = WscdManagerJs::new().expect("construct manager 1");
-    let kid = mgr1.generate_key().await.expect("generate key");
+    let kid = mgr1.generate_key("ES256").await.expect("generate key");
     let container = mgr1.export_container().expect("export container");
     assert!(
         !container.is_empty(),
@@ -129,7 +129,7 @@ fn fresh_manager_has_only_softkey() {
 async fn generate_on_unregistered_fido2_is_a_no_plugin_error() {
     let mgr = WscdManagerJs::new().expect("construct manager");
     let err = mgr
-        .generate_key_with_plugin("fido2")
+        .generate_key_with_plugin("fido2", "ES256")
         .await
         .expect_err("fido2 is not registered yet");
     let msg = format!("{:?}", JsValue::from(err));
@@ -154,7 +154,7 @@ async fn register_fido2_makes_the_plugin_reachable_from_js() {
     // the browser's, proving dispatch went to the fido2 plugin and not to
     // the manager's "no plugin found".
     let err = mgr
-        .generate_key_with_plugin("fido2")
+        .generate_key_with_plugin("fido2", "ES256")
         .await
         .expect_err("no authenticator in headless Chrome");
     let msg = format!("{:?}", JsValue::from(err));
@@ -173,7 +173,7 @@ async fn register_fido2_makes_the_plugin_reachable_from_js() {
     }
 
     // Softkey keeps working next to it, and is still the default.
-    let kid = mgr.generate_key().await.expect("softkey generate");
+    let kid = mgr.generate_key("ES256").await.expect("softkey generate");
     let props = mgr.security_properties(&kid).unwrap();
     assert_eq!(get_str(&props, "key_storage"), "software");
 }

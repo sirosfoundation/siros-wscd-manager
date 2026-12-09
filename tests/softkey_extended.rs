@@ -8,6 +8,8 @@
 ///   - multi-key: ES256 and EdDSA coexist and sign independently
 ///   - rotate_lifecycle via WscdManager produces new key context
 ///   - container with multiple algorithms survives full roundtrip
+///   - ES384 keys: generation, verifiable signatures, JWK, lifecycle, and
+///     coexistence with ES256 keys
 #[cfg(test)]
 mod tests {
     use async_trait::async_trait;
@@ -230,6 +232,7 @@ mod tests {
                     plugin_id: "softkey".into(),
                     context_id: ctx.into(),
                     factor_kind: FactorKind::Opaque,
+                    algorithm: Algorithm::ES256,
                 },
                 &auth,
                 &progress,
@@ -256,6 +259,7 @@ mod tests {
                 &RotateLifecycleRequest {
                     plugin_id: "softkey".into(),
                     context_id: ctx.into(),
+                    algorithm: Algorithm::ES256,
                 },
                 &auth,
                 &progress,
@@ -308,6 +312,7 @@ mod tests {
                     plugin_id: "softkey".into(),
                     context_id: ctx.into(),
                     factor_kind: FactorKind::Opaque,
+                    algorithm: Algorithm::ES256,
                 },
                 &auth,
                 &progress,
@@ -326,6 +331,7 @@ mod tests {
                     plugin_id: "softkey".into(),
                     context_id: ctx.into(),
                     factor_kind: FactorKind::Opaque,
+                    algorithm: Algorithm::ES256,
                 },
                 &auth,
                 &progress,
@@ -361,6 +367,10 @@ mod tests {
             .generate_key(Algorithm::EdDSA, &auth, &progress)
             .await
             .expect("k3");
+        let k4 = plugin
+            .generate_key(Algorithm::ES384, &auth, &progress)
+            .await
+            .expect("k4");
 
         let container = plugin.export_container().expect("export");
         let restored = SoftkeyPlugin::from_container(&container).expect("restore");
@@ -368,17 +378,20 @@ mod tests {
         let restored_keys: Vec<KeyInfo> = restored.list_keys().await.expect("list");
         assert_eq!(
             restored_keys.len(),
-            3,
-            "all 3 keys survive container roundtrip"
+            4,
+            "all 4 keys survive container roundtrip"
         );
 
         for (kid, alg) in [
             (&k1.kid, Algorithm::ES256),
             (&k2.kid, Algorithm::ES256),
             (&k3.kid, Algorithm::EdDSA),
+            (&k4.kid, Algorithm::ES384),
         ] {
             assert!(
-                restored_keys.iter().any(|k| &k.kid == kid),
+                restored_keys
+                    .iter()
+                    .any(|k| &k.kid == kid && k.algorithm == alg),
                 "kid {} missing after restore",
                 kid.0
             );
@@ -387,5 +400,149 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("sign after restore for {}: {}", kid.0, e));
         }
+    }
+
+    // ─── ES384 ───────────────────────────────────────────────────────────────
+
+    fn p384_verifying_key(jwk: &serde_json::Value) -> p384::ecdsa::VerifyingKey {
+        use base64ct::{Base64UrlUnpadded, Encoding};
+        let coord = |name: &str| {
+            let bytes = Base64UrlUnpadded::decode_vec(jwk[name].as_str().unwrap()).unwrap();
+            assert_eq!(bytes.len(), 48, "P-384 {name} coordinate is 48 octets");
+            bytes
+        };
+        let mut sec1 = vec![0x04];
+        sec1.extend(coord("x"));
+        sec1.extend(coord("y"));
+        p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap()
+    }
+
+    /// An ES384 key signs with P-384 / SHA-384: a 96-octet `r || s` that
+    /// verifies against the exported P-384 JWK, and a listing that says
+    /// ES384.
+    #[tokio::test]
+    async fn softkey_es384_generate_sign_verify() {
+        use p384::ecdsa::signature::Verifier;
+
+        let plugin = SoftkeyPlugin::new();
+        let key = plugin
+            .generate_key(Algorithm::ES384, &StubAuth, &NoopProgress)
+            .await
+            .expect("ES384 key gen");
+        assert_eq!(key.public_key_jwk["kty"], "EC");
+        assert_eq!(key.public_key_jwk["crv"], "P-384");
+
+        let exported = plugin.export_public_key(&key.kid).await.unwrap();
+        assert_eq!(exported, key.public_key_jwk);
+        assert!(exported.get("d").is_none());
+
+        let data = b"header.payload";
+        let sig = plugin
+            .sign(&key.kid, data, Algorithm::ES384, &StubAuth, &NoopProgress)
+            .await
+            .unwrap();
+        assert_eq!(sig.0.len(), 96, "ES384 raw signature is 96 octets");
+        let sig = p384::ecdsa::Signature::from_slice(&sig.0).unwrap();
+        p384_verifying_key(&exported)
+            .verify(data, &sig)
+            .expect("an ES384 signature verifies with SHA-384 over the input");
+
+        let listed = plugin.list_keys().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].algorithm, Algorithm::ES384);
+    }
+
+    /// ES256 and ES384 keys in one store each sign with their own curve,
+    /// whatever algorithm the caller passes.
+    #[tokio::test]
+    async fn softkey_es256_and_es384_keys_coexist() {
+        let plugin = SoftkeyPlugin::new();
+        let p256 = plugin
+            .generate_key(Algorithm::ES256, &StubAuth, &NoopProgress)
+            .await
+            .unwrap();
+        let p384 = plugin
+            .generate_key(Algorithm::ES384, &StubAuth, &NoopProgress)
+            .await
+            .unwrap();
+        for (kid, len) in [(&p256.kid, 64), (&p384.kid, 96)] {
+            for passed in [Algorithm::ES256, Algorithm::ES384] {
+                let sig = plugin
+                    .sign(kid, b"x", passed, &StubAuth, &NoopProgress)
+                    .await
+                    .unwrap();
+                assert_eq!(sig.0.len(), len, "{kid} signed with {passed}");
+            }
+        }
+    }
+
+    /// Lifecycle register and rotate make keys of the requested algorithm.
+    #[tokio::test]
+    async fn softkey_lifecycle_uses_the_requested_algorithm() {
+        let plugin = SoftkeyPlugin::new();
+        plugin
+            .register_lifecycle(
+                &RegisterLifecycleRequest {
+                    plugin_id: "softkey".into(),
+                    context_id: "ctx".into(),
+                    factor_kind: FactorKind::RawSign,
+                    algorithm: Algorithm::ES384,
+                },
+                &StubAuth,
+                &NoopProgress,
+            )
+            .await
+            .unwrap();
+        plugin
+            .rotate_lifecycle(
+                &RotateLifecycleRequest {
+                    plugin_id: "softkey".into(),
+                    context_id: "ctx".into(),
+                    algorithm: Algorithm::ES384,
+                },
+                &StubAuth,
+                &NoopProgress,
+            )
+            .await
+            .unwrap();
+        let keys = plugin.list_keys().await.unwrap();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.iter().all(|k| k.algorithm == Algorithm::ES384));
+    }
+
+    /// A container naming an algorithm this build does not know fails to
+    /// load; it is never read as ES256. Containers written before ES384
+    /// existed still load.
+    #[tokio::test]
+    async fn softkey_container_algorithm_names_are_checked() {
+        let plugin = SoftkeyPlugin::new();
+        let key = plugin
+            .generate_key(Algorithm::ES256, &StubAuth, &NoopProgress)
+            .await
+            .unwrap();
+        let container: serde_json::Value =
+            serde_json::from_slice(&plugin.export_container().unwrap()).unwrap();
+        let stored = container["keys"][0].clone();
+        assert_eq!(
+            stored["algorithm"], "ES256",
+            "the name on the wire is unchanged"
+        );
+
+        // The pre-lifecycle bare-array shape, as an older build wrote it.
+        let legacy = serde_json::to_vec(&serde_json::json!([stored.clone()])).unwrap();
+        let restored = SoftkeyPlugin::from_container(&legacy).unwrap();
+        assert_eq!(
+            restored.list_keys().await.unwrap()[0].algorithm,
+            Algorithm::ES256
+        );
+        restored
+            .sign(&key.kid, b"x", Algorithm::ES256, &StubAuth, &NoopProgress)
+            .await
+            .unwrap();
+
+        let mut unknown = stored;
+        unknown["algorithm"] = "ES999".into();
+        let unknown = serde_json::to_vec(&serde_json::json!({ "keys": [unknown] })).unwrap();
+        assert!(SoftkeyPlugin::from_container(&unknown).is_err());
     }
 }
