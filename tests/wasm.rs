@@ -197,11 +197,17 @@ fn fido2_state_round_trips_through_export_and_register_with_state() {
         js_array_of_strings(&mgr2.plugin_ids().unwrap()),
         vec!["fido2".to_string(), "softkey".to_string()]
     );
-    assert_eq!(
-        mgr2.export_fido2_state(&[7u8; 32]).unwrap(),
-        state,
-        "restored state re-exports byte-identical"
+    let resealed = mgr2.export_fido2_state(&[7u8; 32]).unwrap();
+    assert_ne!(
+        resealed, state,
+        "AEAD re-export uses a fresh nonce, not byte-identical ciphertext"
     );
+    assert!(mgr2
+        .register_fido2_with_state(&resealed, &[7u8; 32])
+        .is_ok());
+    assert!(mgr2
+        .register_fido2_with_state(&resealed, &[8u8; 32])
+        .is_err());
 
     let garbage = mgr2.register_fido2_with_state(b"not a state blob", &[7u8; 32]);
     assert!(garbage.is_err(), "a corrupt blob is an error, not a panic");
