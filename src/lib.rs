@@ -15,6 +15,7 @@ pub mod plugins;
 #[cfg(feature = "plugin-fido2")]
 pub mod preview_sign_protocol;
 pub mod security;
+mod state;
 mod timeutil;
 pub mod traits;
 pub mod types;

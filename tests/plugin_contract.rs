@@ -461,13 +461,25 @@ async fn apple_se_coexists_with_a_second_independently_registered_plugin() {
             &self,
             _key_tag: &str,
         ) -> Result<siros_wscd_manager::SecureEnclavePublicKey> {
+            self.public_key(_key_tag).await
+        }
+        async fn public_key(
+            &self,
+            _key_tag: &str,
+        ) -> Result<siros_wscd_manager::SecureEnclavePublicKey> {
+            use p256::elliptic_curve::sec1::ToSec1Point;
+            let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+            let point = p256::PublicKey::from(key.verifying_key()).to_sec1_point(false);
             Ok(siros_wscd_manager::SecureEnclavePublicKey {
-                x: vec![1u8; 32],
-                y: vec![2u8; 32],
+                x: point.x().unwrap().to_vec(),
+                y: point.y().unwrap().to_vec(),
             })
         }
-        async fn sign(&self, _key_tag: &str, _data: &[u8]) -> Result<Vec<u8>> {
-            Ok(b"apple-se-signed".to_vec())
+        async fn sign(&self, _key_tag: &str, data: &[u8]) -> Result<Vec<u8>> {
+            use p256::ecdsa::signature::Signer as _;
+            let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+            let signature: p256::ecdsa::Signature = key.sign(data);
+            Ok(signature.to_bytes().to_vec())
         }
         async fn delete_key(&self, _key_tag: &str) -> Result<()> {
             Ok(())
@@ -520,11 +532,8 @@ async fn apple_se_coexists_with_a_second_independently_registered_plugin() {
         )
         .await
         .unwrap();
-    assert_eq!(
-        se_sig.0,
-        b"apple-se-signed".to_vec(),
-        "an apple-se-generated key must route to the apple-se plugin, not softkey"
-    );
+    assert_eq!(se_sig.0.len(), 64);
+    assert_ne!(se_sig.0, soft_sig.0);
 
     // `list_keys` aggregates across both, proving neither plugin's registry
     // silently swallowed the other's keys.
@@ -611,16 +620,25 @@ async fn es384_requests_pass_over_the_secure_enclave_to_a_plugin_that_can_serve_
             &self,
             key_tag: &str,
         ) -> Result<siros_wscd_manager::SecureEnclavePublicKey> {
-            let mut x = vec![1u8; 32];
-            x[..key_tag.len().min(32)]
-                .copy_from_slice(&key_tag.as_bytes()[..key_tag.len().min(32)]);
+            self.public_key(key_tag).await
+        }
+        async fn public_key(
+            &self,
+            _key_tag: &str,
+        ) -> Result<siros_wscd_manager::SecureEnclavePublicKey> {
+            use p256::elliptic_curve::sec1::ToSec1Point;
+            let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+            let point = p256::PublicKey::from(key.verifying_key()).to_sec1_point(false);
             Ok(siros_wscd_manager::SecureEnclavePublicKey {
-                x,
-                y: vec![2u8; 32],
+                x: point.x().unwrap().to_vec(),
+                y: point.y().unwrap().to_vec(),
             })
         }
-        async fn sign(&self, _key_tag: &str, _data: &[u8]) -> Result<Vec<u8>> {
-            Ok(vec![0u8; 64])
+        async fn sign(&self, _key_tag: &str, data: &[u8]) -> Result<Vec<u8>> {
+            use p256::ecdsa::signature::Signer as _;
+            let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+            let signature: p256::ecdsa::Signature = key.sign(data);
+            Ok(signature.to_bytes().to_vec())
         }
         async fn delete_key(&self, _key_tag: &str) -> Result<()> {
             Ok(())

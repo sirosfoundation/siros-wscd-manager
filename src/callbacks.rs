@@ -265,6 +265,10 @@ pub trait SecureEnclaveCallback: Send + Sync {
     /// coordinates, 32 bytes each.
     async fn generate_key(&self, key_tag: &str) -> Result<SecureEnclavePublicKey>;
 
+    /// Query the current public key for `key_tag`. Restore uses this to
+    /// reconcile imported state before signing or deletion is enabled.
+    async fn public_key(&self, key_tag: &str) -> Result<SecureEnclavePublicKey>;
+
     /// Sign `data` with the Secure Enclave key tagged `key_tag`.
     ///
     /// `SecureEnclave.P256.Signing.PrivateKey.signature(for:)` hashes its

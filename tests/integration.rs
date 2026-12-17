@@ -773,6 +773,7 @@ mod tests {
     // ── Fido2SignPlugin (FIDO2 rawSign) plugin tests ──────────────────────
 
     use ciborium::Value;
+    use sha2::Digest as _;
     use siros_wscd_manager::callbacks::Ctap2Transport;
     use siros_wscd_manager::ctap2_client_pin;
     use siros_wscd_manager::plugins::fido2_sign::Fido2SignPlugin;
@@ -789,6 +790,8 @@ mod tests {
     /// response-parsing logic end to end, rather than intercepting at a
     /// structured business-object layer above it.
     struct MockCtap2 {
+        /// Outer WebAuthn credential key used to authenticate every assertion.
+        outer_credential_key: p256::ecdsa::SigningKey,
         /// Stored credentials, keyed by nothing in particular; see
         /// [`MockCredential`].
         credentials: Mutex<Vec<MockCredential>>,
@@ -821,7 +824,9 @@ mod tests {
 
     impl MockCtap2 {
         fn new() -> Self {
+            use p256::elliptic_curve::Generate as _;
             Self {
+                outer_credential_key: p256::ecdsa::SigningKey::generate(),
                 credentials: Mutex::new(Vec::new()),
                 arkg_secrets: Mutex::new(None),
                 pending_key_agreement: Mutex::new(None),
@@ -844,6 +849,23 @@ mod tests {
                 data[32] |= 0x04;
             }
             data
+        }
+
+        fn assertion_response(&self, auth_data: Vec<u8>, client_data_hash: &[u8]) -> Vec<u8> {
+            use p256::ecdsa::signature::Signer as _;
+            let mut signed = auth_data.clone();
+            signed.extend_from_slice(client_data_hash);
+            let outer_signature: p256::ecdsa::Signature = self.outer_credential_key.sign(&signed);
+            let assert_obj = Value::Map(vec![
+                (Value::Integer(2.into()), Value::Bytes(auth_data)),
+                (
+                    Value::Integer(3.into()),
+                    Value::Bytes(outer_signature.to_der().as_bytes().to_vec()),
+                ),
+            ]);
+            let mut response = vec![0x00u8];
+            response.extend(encode_value(&assert_obj));
+            response
         }
 
         /// A mock that behaves like real previewSign hardware: `generateKey`
@@ -1056,8 +1078,8 @@ mod tests {
         attested: Option<(&[u8], &[u8], &[u8])>, // (aaguid, cred_id, cose_key_bytes)
         extensions: Option<Value>,
     ) -> Vec<u8> {
-        let mut buf = vec![0u8; 32];
-        let mut flags = 0u8;
+        let mut buf = sha2::Sha256::digest(b"siros.wscd.preview-sign").to_vec();
+        let mut flags = 0x01u8; // UP
         if attested.is_some() {
             flags |= 0x40;
         }
@@ -1264,8 +1286,11 @@ mod tests {
                     let mut credential_id = b"mock-credential-id-".to_vec();
                     credential_id.extend_from_slice(&key_handle);
 
-                    let (ox, oy, _) = generate_p256_keypair();
-                    let outer_cose = encode_cose_ec2_key(&ox, &oy);
+                    let outer_cose = {
+                        let public =
+                            p256::PublicKey::from(self.outer_credential_key.verifying_key());
+                        encode_value(&cose_ec2_value(&public))
+                    };
                     let signed_extensions = Value::Map(vec![(
                         Value::Text("previewSign".into()),
                         Value::Map(vec![(
@@ -1299,6 +1324,10 @@ mod tests {
                     Ok(response)
                 }
                 0x02 => {
+                    let client_data_hash = cbor_get(map, 2)
+                        .and_then(|v| v.as_bytes())
+                        .expect("missing clientDataHash")
+                        .clone();
                     // authenticatorGetAssertion: previewSign.signByCredential's
                     // keyHandle (key 2) and tbs (key 6), inside extensions - key
                     // 4 of the OUTER GetAssertion params (per CTAP2 §6.2; distinct
@@ -1376,11 +1405,7 @@ mod tests {
                             Value::Map(vec![(Value::Integer(6.into()), Value::Bytes(der_sig))]),
                         )]);
                         let auth_data = self.assertion_auth_data(signed_extensions);
-                        let assert_obj =
-                            Value::Map(vec![(Value::Integer(2.into()), Value::Bytes(auth_data))]);
-                        let mut response = vec![0x00u8];
-                        response.extend(encode_value(&assert_obj));
-                        return Ok(response);
+                        return Ok(self.assertion_response(auth_data, &client_data_hash));
                     }
 
                     if is_bls_credential {
@@ -1393,11 +1418,7 @@ mod tests {
                             Value::Map(vec![(Value::Integer(6.into()), Value::Bytes(raw_sig))]),
                         )]);
                         let auth_data = self.assertion_auth_data(signed_extensions);
-                        let assert_obj =
-                            Value::Map(vec![(Value::Integer(2.into()), Value::Bytes(auth_data))]);
-                        let mut response = vec![0x00u8];
-                        response.extend(encode_value(&assert_obj));
-                        return Ok(response);
+                        return Ok(self.assertion_response(auth_data, &client_data_hash));
                     }
 
                     let creds = self.credentials.lock().unwrap();
@@ -1433,12 +1454,7 @@ mod tests {
                         Value::Map(vec![(Value::Integer(6.into()), Value::Bytes(der_sig))]),
                     )]);
                     let auth_data = self.assertion_auth_data(signed_extensions);
-                    let assert_obj =
-                        Value::Map(vec![(Value::Integer(2.into()), Value::Bytes(auth_data))]);
-
-                    let mut response = vec![0x00u8];
-                    response.extend(encode_value(&assert_obj));
-                    Ok(response)
+                    Ok(self.assertion_response(auth_data, &client_data_hash))
                 }
                 other => Err(WscdError::Crypto(format!(
                     "mock: unexpected command 0x{other:02x}"
@@ -1461,8 +1477,9 @@ mod tests {
             "algorithm":-7,"attestation_object":[],"client_data_hash":[],
             "created_at":0}],"next_id":1,"lifecycle":{}}"#;
         assert!(
-            Fido2SignPlugin::from_state(Box::new(MockCtap2::new()), good.as_bytes()).is_ok(),
-            "a well-formed P-256 record must load"
+            Fido2SignPlugin::from_state(Box::new(MockCtap2::new()), good.as_bytes(), &[7u8; 32])
+                .is_err(),
+            "unauthenticated JSON state must not load"
         );
 
         // 40 octets: neither curve.
@@ -1471,11 +1488,11 @@ mod tests {
             r#""pub_x":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]"#,
         );
         // Fido2SignPlugin is not Debug, so match rather than expect_err.
-        match Fido2SignPlugin::from_state(Box::new(MockCtap2::new()), bad.as_bytes()) {
+        match Fido2SignPlugin::from_state(Box::new(MockCtap2::new()), bad.as_bytes(), &[7u8; 32]) {
             Ok(_) => panic!("a 40-octet coordinate is not a key on either curve"),
             Err(err) => assert!(
-                format!("{err}").contains("40"),
-                "the error should name the bad width, got: {err}"
+                format!("{err}").contains("sealed plugin state"),
+                "unauthenticated state must fail before field interpretation, got: {err}"
             ),
         }
     }
@@ -1488,12 +1505,13 @@ mod tests {
         "pub_x":[],"pub_y":[],"public_point":[161,161,161],
         "algorithm":-65609,"attestation_object":[],"client_data_hash":[],
         "created_at":0}],"next_id":1,"lifecycle":{}}"#;
-        match Fido2SignPlugin::from_state(Box::new(MockCtap2::new()), legacy.as_bytes()) {
+        match Fido2SignPlugin::from_state(Box::new(MockCtap2::new()), legacy.as_bytes(), &[7u8; 32])
+        {
             Ok(_) => panic!("a legacy public_point record was accepted and would be misclassified"),
             Err(err) => {
                 let msg = format!("{err}");
                 assert!(
-                    msg.contains("0-octet"),
+                    msg.contains("sealed plugin state"),
                     "should name the empty coordinate, got: {msg}"
                 );
             }
@@ -1555,7 +1573,7 @@ mod tests {
 
         // Exactly what zk-cred-bbs hands over: a 32-octet digest.
         let challenge: Vec<u8> = (0..32u8).collect();
-        let sig = plugin
+        let error = plugin
             .sign(
                 &gen.kid,
                 &challenge,
@@ -1564,7 +1582,7 @@ mod tests {
                 &progress,
             )
             .await
-            .expect("signing a pre-hashed key binding challenge");
+            .expect_err("unverifiable BLS signatures fail closed");
 
         let seen = mock.last_tbs.lock().unwrap().clone().expect("tbs recorded");
         assert_eq!(
@@ -1572,11 +1590,7 @@ mod tests {
             "the challenge must reach the authenticator verbatim; \
              a second SHA-256 here silently breaks every proof"
         );
-        assert_eq!(
-            sig.0.len(),
-            64,
-            "Schnorr-over-G1 is two raw 32-octet scalars, not DER"
-        );
+        assert!(matches!(error, WscdError::Unsupported { .. }));
     }
 
     /// An ES256 key must keep hashing its input — the BLS change must not
@@ -1679,6 +1693,18 @@ mod tests {
         assert!(events.contains(&"waiting_for_user".to_string()));
         assert!(events.contains(&"complete".to_string()));
 
+        // M2: algorithm mismatch is rejected before any authenticator prompt.
+        assert!(plugin
+            .sign(
+                &gen.kid,
+                b"FIDO2 rawSign test",
+                Algorithm::ES384,
+                &auth,
+                &progress
+            )
+            .await
+            .is_err());
+
         // Sign data
         let data = b"FIDO2 rawSign test";
         let sig = plugin
@@ -1767,13 +1793,13 @@ mod tests {
             .unwrap();
 
         // Export state
-        let state = plugin1.export_state().unwrap();
+        let state = plugin1.export_state(&[7u8; 32]).unwrap();
 
         // Restore into a new plugin (with a fresh transport that has
         // the same credentials — simulating reconnecting to the same
         // authenticator)
         let transport2 = Box::new(MockCtap2::new());
-        let plugin2 = Fido2SignPlugin::from_state(transport2, &state).unwrap();
+        let plugin2 = Fido2SignPlugin::from_state(transport2, &state, &[7u8; 32]).unwrap();
 
         // Keys should be restored
         let keys = plugin2.list_keys().await.unwrap();
@@ -1866,13 +1892,14 @@ mod tests {
             .generate_key(Algorithm::ES256, &auth, &progress)
             .await
             .unwrap();
-        let state = plugin.export_state().unwrap();
+        let state = plugin.export_state(&[7u8; 32]).unwrap();
         drop(plugin);
 
         // Same authenticator (same ARKG secrets), fresh plugin instance -
         // exactly the app-restart case.
         let restored =
-            Fido2SignPlugin::from_state(Box::new(SharedMock(mock.clone())), &state).unwrap();
+            Fido2SignPlugin::from_state(Box::new(SharedMock(mock.clone())), &state, &[7u8; 32])
+                .unwrap();
 
         let data = b"signed after a restart";
         let sig = restored
@@ -1953,7 +1980,7 @@ mod tests {
         // The BLS key signs a 32-octet challenge and comes back as two raw
         // scalars, with no ARKG derivation attempted on its behalf.
         let challenge: Vec<u8> = (0..32u8).collect();
-        let bls_sig = plugin
+        let error = plugin
             .sign(
                 &bls_key.kid,
                 &challenge,
@@ -1962,8 +1989,8 @@ mod tests {
                 &progress,
             )
             .await
-            .expect("a BLS key must not be routed down the ARKG path");
-        assert_eq!(bls_sig.0.len(), 64);
+            .expect_err("unverifiable BLS signatures fail closed without ARKG routing");
+        assert!(matches!(error, WscdError::Unsupported { .. }));
         assert_eq!(mock.last_tbs.lock().unwrap().clone().unwrap(), challenge);
 
         // And the ARKG key still verifies afterwards.
@@ -2288,14 +2315,8 @@ mod tests {
                 &NoopProgress,
             )
             .await
-            .unwrap();
-        assert!(!unverified.factors.satisfies_two_categories());
-        assert_eq!(unverified.factors.factors().len(), 1);
-        assert!(unverified
-            .factors
-            .shortfall()
-            .unwrap()
-            .contains("user-verified flag"));
+            .unwrap_err();
+        assert!(matches!(unverified, WscdError::AuthRequired));
         mock.set_report_uv(true);
 
         // The host cannot assert possession.
@@ -2343,19 +2364,36 @@ mod tests {
         /// that classification step in isolation.
         struct UvmTransport {
             inner: std::sync::Arc<MockCtap2>,
-            factor: AuthFactor,
         }
         #[async_trait]
         impl Ctap2Transport for UvmTransport {
             async fn ctap2_send_command(&self, command: &[u8]) -> Result<Vec<u8>> {
                 let response = self.inner.ctap2_send_command(command).await?;
                 if command.first() == Some(&0x02) {
-                    let mut result =
-                        preview_sign_protocol::parse_get_assertion_response(&response)?;
-                    result.verified_factor = Some(self.factor.clone());
-                    Ok(preview_sign_protocol::encode_get_assertion_response(
-                        &result,
-                    ))
+                    let result = preview_sign_protocol::parse_get_assertion_response(&response)?;
+                    let params: Value = ciborium::de::from_reader(&command[1..]).unwrap();
+                    let client_data_hash = cbor_get(cbor_map(&params), 2)
+                        .and_then(|v| v.as_bytes())
+                        .unwrap();
+                    let extensions = Value::Map(vec![
+                        (
+                            Value::Text("previewSign".into()),
+                            Value::Map(vec![(
+                                Value::Integer(6.into()),
+                                Value::Bytes(result.signature),
+                            )]),
+                        ),
+                        (
+                            Value::Text("uvm".into()),
+                            Value::Array(vec![Value::Array(vec![
+                                Value::Integer(4.into()),
+                                Value::Integer(1.into()),
+                                Value::Integer(1.into()),
+                            ])]),
+                        ),
+                    ]);
+                    let auth_data = self.inner.assertion_auth_data(extensions);
+                    Ok(self.inner.assertion_response(auth_data, client_data_hash))
                 } else {
                     Ok(response)
                 }
@@ -2368,7 +2406,6 @@ mod tests {
         let mock = std::sync::Arc::new(MockCtap2::new());
         let plugin = Fido2SignPlugin::new(Box::new(UvmTransport {
             inner: mock.clone(),
-            factor: factor(FactorCategory::Inherence, "fingerprint_external"),
         }));
         let gen = plugin
             .generate_key(Algorithm::ES256, &StubAuth, &NoopProgress)
@@ -2392,7 +2429,7 @@ mod tests {
         assert!(outcome.factors.satisfies_two_categories());
         assert_eq!(
             outcome.factors.factors()[1],
-            factor(FactorCategory::Inherence, "fingerprint_external")
+            factor(FactorCategory::Knowledge, "other")
         );
         assert!(outcome.factors.shortfall().is_none());
 
@@ -2453,7 +2490,7 @@ mod tests {
             .unwrap();
         mock.set_report_uv(false);
         let auth = PinCounter::new(b"123456");
-        let outcome = plugin
+        let error = plugin
             .sign_with_factors(
                 &gen.kid,
                 b"tbs",
@@ -2463,16 +2500,9 @@ mod tests {
                 &NoopProgress,
             )
             .await
-            .unwrap();
+            .unwrap_err();
         assert_eq!(auth.prompts(), 1);
-        assert!(!outcome.factors.satisfies_two_categories());
-        assert_eq!(
-            outcome.factors.factors(),
-            &[factor(
-                FactorCategory::Possession,
-                "key_in_local_external_wscd"
-            )]
-        );
+        assert!(matches!(error, WscdError::AuthRequired));
     }
 
     /// A plugin that applies no user verification says so, and refuses a
@@ -2572,10 +2602,13 @@ mod tests {
                 _user_authentication_methods: &[String],
                 _unlocked_device_required: bool,
             ) -> Result<AndroidKeystoreSecurityLevel> {
+                use p256::elliptic_curve::sec1::ToSec1Point;
+                let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+                let point = p256::PublicKey::from(key.verifying_key()).to_sec1_point(false);
                 let jwk = serde_json::json!({
                     "kty": "EC", "crv": "P-256",
-                    "x": base64ct::Base64UrlUnpadded::encode_string(alias.as_bytes()),
-                    "y": base64ct::Base64UrlUnpadded::encode_string(&[9u8; 32]),
+                    "x": base64ct::Base64UrlUnpadded::encode_string(point.x().unwrap()),
+                    "y": base64ct::Base64UrlUnpadded::encode_string(point.y().unwrap()),
                 });
                 self.keys.lock().unwrap().insert(alias.to_string(), jwk);
                 Ok(AndroidKeystoreSecurityLevel::StrongBox)
@@ -2598,7 +2631,10 @@ mod tests {
                 _algorithm: Algorithm,
                 data: &[u8],
             ) -> Result<Vec<u8>> {
-                Ok(data.to_vec())
+                use p256::ecdsa::signature::Signer as _;
+                let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+                let signature: p256::ecdsa::Signature = key.sign(data);
+                Ok(signature.to_bytes().to_vec())
             }
             async fn aliases(&self) -> Result<Vec<String>> {
                 Ok(self.keys.lock().unwrap().keys().cloned().collect())

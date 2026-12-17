@@ -118,7 +118,7 @@ fn fresh_manager_has_only_softkey() {
         js_array_of_strings(&mgr.plugin_ids().unwrap()),
         vec!["softkey".to_string()]
     );
-    let err = mgr.export_fido2_state();
+    let err = mgr.export_fido2_state(&[7u8; 32]);
     assert!(
         err.is_err(),
         "exportFido2State before registerFido2 must be an error, not a panic"
@@ -182,26 +182,28 @@ async fn register_fido2_makes_the_plugin_reachable_from_js() {
 fn fido2_state_round_trips_through_export_and_register_with_state() {
     let mgr1 = WscdManagerJs::new().expect("construct manager 1");
     mgr1.register_fido2().expect("register fido2");
-    let state = mgr1.export_fido2_state().expect("export empty fido2 state");
+    let state = mgr1
+        .export_fido2_state(&[7u8; 32])
+        .expect("export empty fido2 state");
     assert!(
         !state.is_empty(),
         "even an empty key set serialises to something"
     );
 
     let mgr2 = WscdManagerJs::new().expect("construct manager 2");
-    mgr2.register_fido2_with_state(&state)
+    mgr2.register_fido2_with_state(&state, &[7u8; 32])
         .expect("restore fido2 plugin from exported state");
     assert_eq!(
         js_array_of_strings(&mgr2.plugin_ids().unwrap()),
         vec!["fido2".to_string(), "softkey".to_string()]
     );
     assert_eq!(
-        mgr2.export_fido2_state().unwrap(),
+        mgr2.export_fido2_state(&[7u8; 32]).unwrap(),
         state,
         "restored state re-exports byte-identical"
     );
 
-    let garbage = mgr2.register_fido2_with_state(b"not a state blob");
+    let garbage = mgr2.register_fido2_with_state(b"not a state blob", &[7u8; 32]);
     assert!(garbage.is_err(), "a corrupt blob is an error, not a panic");
 }
 

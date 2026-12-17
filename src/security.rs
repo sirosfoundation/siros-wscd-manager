@@ -20,6 +20,37 @@ pub(crate) fn require_algorithm(stored: Algorithm, requested: Algorithm) -> Resu
     })
 }
 
+/// Validate an EC JWK's exact coordinate width and SEC1 curve membership.
+pub fn validate_ec_public_jwk(jwk: &serde_json::Value, algorithm: Algorithm) -> Result<()> {
+    use base64ct::{Base64UrlUnpadded, Encoding as _};
+
+    let coordinate = |name: &str| -> Result<Vec<u8>> {
+        let encoded = jwk
+            .get(name)
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| WscdError::Crypto(format!("EC JWK has no {name}")))?;
+        Base64UrlUnpadded::decode_vec(encoded)
+            .map_err(|e| WscdError::Crypto(format!("invalid EC JWK {name}: {e}")))
+    };
+    let x = coordinate("x")?;
+    let y = coordinate("y")?;
+    let mut sec1 = vec![4];
+    sec1.extend_from_slice(&x);
+    sec1.extend_from_slice(&y);
+    match algorithm {
+        Algorithm::ES256 => p256::PublicKey::from_sec1_bytes(&sec1)
+            .map(|_| ())
+            .map_err(|e| WscdError::Crypto(format!("invalid P-256 public key: {e}"))),
+        Algorithm::ES384 => p384::PublicKey::from_sec1_bytes(&sec1)
+            .map(|_| ())
+            .map_err(|e| WscdError::Crypto(format!("invalid P-384 public key: {e}"))),
+        other => Err(WscdError::Unsupported {
+            plugin: "key state".into(),
+            op: format!("validate {other} EC public key"),
+        }),
+    }
+}
+
 fn validate_raw_scalars(raw: &[u8], width: usize) -> Result<()> {
     if raw.len() != width * 2 {
         return Err(WscdError::Crypto(format!(
@@ -99,7 +130,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            canonicalize_ecdsa_der(&p256_high.to_der().as_bytes(), Algorithm::ES256).unwrap(),
+            canonicalize_ecdsa_der(p256_high.to_der().as_bytes(), Algorithm::ES256).unwrap(),
             p256_high.normalize_s().to_bytes().to_vec()
         );
 
@@ -114,7 +145,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            canonicalize_ecdsa_der(&p384_high.to_der().as_bytes(), Algorithm::ES384).unwrap(),
+            canonicalize_ecdsa_der(p384_high.to_der().as_bytes(), Algorithm::ES384).unwrap(),
             p384_high.normalize_s().to_bytes().to_vec()
         );
     }

@@ -150,14 +150,22 @@ impl AndroidKeystorePlugin {
     /// host app must still protect this blob (the aliases are meaningful
     /// identifiers, and the attestation chains are PII-adjacent device
     /// identity evidence).
-    pub fn from_state(
+    pub async fn from_state(
         callback: Box<dyn AndroidKeystoreCallback>,
         state_bytes: &[u8],
+        state_key: &[u8],
     ) -> Result<Self> {
-        let exported: ExportedPluginState = serde_json::from_slice(state_bytes)
+        let plaintext = crate::state::open(PLUGIN_ID, state_key, state_bytes)?;
+        let exported: ExportedPluginState = serde_json::from_slice(&plaintext)
             .map_err(|e| WscdError::Serialization(e.to_string()))?;
         let mut keys = HashMap::with_capacity(exported.keys.len());
         for k in exported.keys {
+            if !k.alias.starts_with("org.siros.wscd.android-keystore.") {
+                return Err(WscdError::Serialization(format!(
+                    "stored key '{}' has an alias outside this plugin's namespace",
+                    k.kid
+                )));
+            }
             if !supported(k.algorithm) {
                 return Err(WscdError::Serialization(format!(
                     "stored key '{}' records algorithm {}, which this plugin does not make",
@@ -167,6 +175,32 @@ impl AndroidKeystorePlugin {
             k.algorithm
                 .check_public_jwk(&k.public_key_jwk)
                 .map_err(|e| WscdError::Serialization(format!("stored key '{}': {e}", k.kid)))?;
+            crate::security::validate_ec_public_jwk(&k.public_key_jwk, k.algorithm)
+                .map_err(|e| WscdError::Serialization(format!("stored key '{}': {e}", k.kid)))?;
+            let thumbprint = crate::plugins::jwk_thumbprint(&k.public_key_jwk)?;
+            if k.kid != thumbprint {
+                return Err(WscdError::Serialization(format!(
+                    "stored key '{}' does not match its public-key thumbprint",
+                    k.kid
+                )));
+            }
+            // Reconcile every security-relevant field with the live backend
+            // before enabling sign/delete. Imported aliases, keys, chains and
+            // assurance metadata are never trusted on their own.
+            let live_jwk = callback.public_key_jwk(&k.alias).await?;
+            let live_level = callback.security_level(&k.alias).await?;
+            let live_methods = callback.user_authentication_methods(&k.alias).await?;
+            let live_certificates = callback.certificate_chain(&k.alias).await?;
+            if live_jwk != k.public_key_jwk
+                || live_level != k.security_level
+                || live_methods != k.user_authentication_methods
+                || live_certificates != k.certificates
+            {
+                return Err(WscdError::Serialization(format!(
+                    "stored key '{}' does not match the live Android Keystore key and security properties",
+                    k.kid
+                )));
+            }
             keys.entry(k.kid.clone()).or_insert(k);
         }
         Ok(Self {
@@ -179,13 +213,14 @@ impl AndroidKeystorePlugin {
     /// later restore via [`Self::from_state`]. Without this, every key
     /// becomes unreachable after a process restart — see
     /// `WscdManager::bind_keys`'s doc comment.
-    pub fn export_state(&self) -> Result<Vec<u8>> {
+    pub fn export_state(&self, state_key: &[u8]) -> Result<Vec<u8>> {
         let state = self.lock_state();
         let mut keys: Vec<StoredAndroidKey> = state.keys.values().cloned().collect();
         // Deterministic wire order, like previewSign's export_state.
         keys.sort_by(|a, b| (a.created_at, &a.kid).cmp(&(b.created_at, &b.kid)));
-        serde_json::to_vec(&ExportedPluginState { keys })
-            .map_err(|e| WscdError::Serialization(e.to_string()))
+        let plaintext = serde_json::to_vec(&ExportedPluginState { keys })
+            .map_err(|e| WscdError::Serialization(e.to_string()))?;
+        crate::state::seal(PLUGIN_ID, state_key, &plaintext)
     }
 
     /// Ids of the keys this plugin holds, for `WscdManager::bind_keys` after
@@ -255,8 +290,8 @@ impl AndroidKeystorePlugin {
                 algorithm,
                 Some(attestation_challenge),
                 true,
-                &[],
-                false,
+                &["biometric".to_string(), "device_credential".to_string()],
+                true,
             )
             .await
         {
@@ -301,8 +336,8 @@ impl AndroidKeystorePlugin {
                 algorithm,
                 Some(attestation_challenge),
                 false,
-                &[],
-                false,
+                &["biometric".to_string(), "device_credential".to_string()],
+                true,
             )
             .await
         {
@@ -432,6 +467,7 @@ impl AndroidKeystorePlugin {
         // The host made the key; a key on another curve than the one asked
         // for must not be recorded as this algorithm.
         algorithm.check_public_jwk(&public_key_jwk)?;
+        crate::security::validate_ec_public_jwk(&public_key_jwk, algorithm)?;
         let kid = crate::plugins::jwk_thumbprint(&public_key_jwk)?;
 
         let stored = StoredAndroidKey {
@@ -442,7 +478,10 @@ impl AndroidKeystorePlugin {
             certificates,
             client_data_hash: attestation_challenge.to_vec(),
             security_level,
-            user_authentication_methods: Vec::new(),
+            user_authentication_methods: vec![
+                "biometric".to_string(),
+                "device_credential".to_string(),
+            ],
             created_at: Self::now_unix(),
         };
         {
@@ -518,7 +557,7 @@ impl WscdPlugin for AndroidKeystorePlugin {
         &self,
         kid: &KeyId,
         data: &[u8],
-        _algorithm: Algorithm,
+        requested_algorithm: Algorithm,
         _auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<Signature> {
@@ -527,6 +566,7 @@ impl WscdPlugin for AndroidKeystorePlugin {
         let (alias, algorithm) = {
             let state = self.lock_state();
             let key = Self::find_key(&state, kid)?;
+            crate::security::require_algorithm(key.algorithm, requested_algorithm)?;
             (key.alias.clone(), key.algorithm)
         };
         progress
@@ -535,6 +575,7 @@ impl WscdPlugin for AndroidKeystorePlugin {
             })
             .await;
         let sig = self.callback.sign(&alias, algorithm, data).await?;
+        let sig = crate::security::canonicalize_ecdsa_raw(&sig, algorithm)?;
         progress.on_progress(OperationProgress::Complete).await;
         Ok(Signature(sig))
     }
@@ -626,8 +667,22 @@ mod tests {
     use super::*;
     use crate::callbacks::NoopProgress;
     use crate::types::Secret;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
+
+    async fn restore(
+        callback: Box<dyn AndroidKeystoreCallback>,
+        plaintext: &[u8],
+        state_key: &[u8],
+    ) -> Result<AndroidKeystorePlugin> {
+        let sealed = if plaintext.starts_with(b"{\"keys\"") {
+            crate::state::seal(PLUGIN_ID, state_key, plaintext)?
+        } else {
+            plaintext.to_vec()
+        };
+        AndroidKeystorePlugin::from_state(callback, &sealed, state_key).await
+    }
 
     struct NoAuth;
     #[async_trait]
@@ -680,6 +735,9 @@ mod tests {
     struct FakeKey {
         level: AndroidKeystoreSecurityLevel,
         jwk: serde_json::Value,
+        secret: Vec<u8>,
+        user_authentication_methods: Vec<String>,
+        unlocked_device_required: bool,
         /// The EXACT bytes `generate` was called with for this alias - lets
         /// a test assert on what actually reached the (fake) Keystore, not
         /// just on this plugin's own internal record of what it THINKS it
@@ -730,20 +788,24 @@ mod tests {
             algorithm: Algorithm,
             attestation_challenge: Option<&[u8]>,
             strong_box: bool,
-            _user_authentication_methods: &[String],
-            _unlocked_device_required: bool,
+            user_authentication_methods: &[String],
+            unlocked_device_required: bool,
         ) -> Result<AndroidKeystoreSecurityLevel> {
             // Real StrongBox is P-256 only; the plugin must never ask.
             assert!(
                 !strong_box || algorithm == Algorithm::ES256,
                 "StrongBox requested for {algorithm}"
             );
-            let (crv, width) = match algorithm {
-                Algorithm::ES256 => ("P-256", 32),
-                Algorithm::ES384 => ("P-384", 48),
+            let requested_crv = match algorithm {
+                Algorithm::ES256 => "P-256",
+                Algorithm::ES384 => "P-384",
                 other => panic!("the plugin asked the host for {other}"),
             };
-            let crv = self.substitute_curve.lock().unwrap().unwrap_or(crv);
+            let crv = self
+                .substitute_curve
+                .lock()
+                .unwrap()
+                .unwrap_or(requested_crv);
             if strong_box {
                 self.strongbox_attempts.fetch_add(1, Ordering::SeqCst);
                 if !self.strongbox_available {
@@ -757,18 +819,36 @@ mod tests {
             } else {
                 AndroidKeystoreSecurityLevel::TrustedExecution
             };
-            // A distinct-enough fake EC JWK per alias so two generated keys
-            // never collide on kid (the thumbprint is over x/y).
-            let jwk = serde_json::json!({
-                "kty": "EC", "crv": crv,
-                "x": Base64UrlUnpadded::encode_string(alias.as_bytes()),
-                "y": Base64UrlUnpadded::encode_string(&vec![7u8; width]),
-            });
+            use sha2::Digest as _;
+            let (secret, jwk) = if crv == "P-384" {
+                let secret = sha2::Sha384::digest(alias.as_bytes()).to_vec();
+                let key = p384::ecdsa::SigningKey::from_slice(&secret).unwrap();
+                let point = p384::PublicKey::from(key.verifying_key()).to_sec1_point(false);
+                let jwk = serde_json::json!({
+                    "kty": "EC", "crv": crv,
+                    "x": Base64UrlUnpadded::encode_string(point.x().unwrap()),
+                    "y": Base64UrlUnpadded::encode_string(point.y().unwrap()),
+                });
+                (secret, jwk)
+            } else {
+                let secret = sha2::Sha256::digest(alias.as_bytes()).to_vec();
+                let key = p256::ecdsa::SigningKey::from_slice(&secret).unwrap();
+                let point = p256::PublicKey::from(key.verifying_key()).to_sec1_point(false);
+                let jwk = serde_json::json!({
+                    "kty": "EC", "crv": crv,
+                    "x": Base64UrlUnpadded::encode_string(point.x().unwrap()),
+                    "y": Base64UrlUnpadded::encode_string(point.y().unwrap()),
+                });
+                (secret, jwk)
+            };
             self.keys.lock().unwrap().insert(
                 alias.to_string(),
                 FakeKey {
                     level,
                     jwk,
+                    secret,
+                    user_authentication_methods: user_authentication_methods.to_vec(),
+                    unlocked_device_required,
                     attestation_challenge: attestation_challenge.map(|c| c.to_vec()),
                 },
             );
@@ -792,13 +872,36 @@ mod tests {
             Ok(self.keys.lock().unwrap().get(alias).unwrap().level)
         }
 
-        async fn user_authentication_methods(&self, _alias: &str) -> Result<Vec<String>> {
-            Ok(vec![])
+        async fn user_authentication_methods(&self, alias: &str) -> Result<Vec<String>> {
+            Ok(self
+                .keys
+                .lock()
+                .unwrap()
+                .get(alias)
+                .unwrap()
+                .user_authentication_methods
+                .clone())
         }
 
-        async fn sign(&self, _alias: &str, algorithm: Algorithm, data: &[u8]) -> Result<Vec<u8>> {
+        async fn sign(&self, alias: &str, algorithm: Algorithm, data: &[u8]) -> Result<Vec<u8>> {
+            use p256::ecdsa::signature::Signer as _;
             self.sign_algorithms.lock().unwrap().push(algorithm);
-            Ok(data.to_vec())
+            let keys = self.keys.lock().unwrap();
+            let key = keys.get(alias).unwrap();
+            assert!(key.unlocked_device_required);
+            match algorithm {
+                Algorithm::ES256 => {
+                    let key = p256::ecdsa::SigningKey::from_slice(&key.secret).unwrap();
+                    let signature: p256::ecdsa::Signature = key.sign(data);
+                    Ok(signature.to_bytes().to_vec())
+                }
+                Algorithm::ES384 => {
+                    let key = p384::ecdsa::SigningKey::from_slice(&key.secret).unwrap();
+                    let signature: p384::ecdsa::Signature = key.sign(data);
+                    Ok(signature.to_bytes().to_vec())
+                }
+                other => panic!("unexpected algorithm {other}"),
+            }
         }
 
         async fn aliases(&self) -> Result<Vec<String>> {
@@ -890,21 +993,21 @@ mod tests {
     #[tokio::test]
     async fn security_properties_applies_the_same_chain_length_guard_as_attestation_chain() {
         let client_data_hash = vec![0u8; 32];
-        let exported = serde_json::json!({"keys": [{
-            "kid": "android-0",
-            "alias": "alias-0",
-            "public_key_jwk": {"kty": "EC", "crv": "P-256", "x": "", "y": ""},
-            "certificates": [[1, 2, 3]],
-            "client_data_hash": client_data_hash,
-            "security_level": "StrongBox",
-            "user_authentication_methods": [],
-            "created_at": 1_700_000_000,
-        }]});
-        let plugin = AndroidKeystorePlugin::from_state(
-            Box::new(FakeCallback::new(true)),
-            serde_json::to_vec(&exported).unwrap().as_slice(),
-        )
-        .unwrap();
+        let plugin = AndroidKeystorePlugin::new(Box::new(FakeCallback::new(true)));
+        plugin.lock_state().keys.insert(
+            "android-0".to_string(),
+            StoredAndroidKey {
+                kid: "android-0".to_string(),
+                alias: "alias-0".to_string(),
+                algorithm: Algorithm::ES256,
+                public_key_jwk: serde_json::json!({"kty": "EC", "crv": "P-256", "x": "", "y": ""}),
+                certificates: vec![vec![1, 2, 3]],
+                client_data_hash,
+                security_level: AndroidKeystoreSecurityLevel::StrongBox,
+                user_authentication_methods: vec![],
+                created_at: 1_700_000_000,
+            },
+        );
 
         let chain = plugin
             .attestation_chain(&KeyId("android-0".to_string()))
@@ -931,19 +1034,68 @@ mod tests {
     /// facts `generate_key` already learned.
     #[tokio::test]
     async fn export_and_restore_round_trips_security_properties() {
-        let plugin = AndroidKeystorePlugin::new(Box::new(FakeCallback::new(true)));
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
         let key = plugin
             .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
             .await
             .unwrap();
-        let exported = plugin.export_state().unwrap();
+        let exported = plugin.export_state(&[7u8; 32]).unwrap();
 
-        let restored =
-            AndroidKeystorePlugin::from_state(Box::new(FakeCallback::new(true)), &exported)
-                .unwrap();
+        let restored = restore(Box::new(ArcCallback(fake)), &exported, &[7u8; 32])
+            .await
+            .unwrap();
         let props = restored.security_properties(&key.kid).unwrap();
         assert_eq!(props.key_storage, crate::types::KeyStorageType::Hardware);
         assert_eq!(restored.key_ids(), vec![key.kid]);
+    }
+
+    /// H3: changing a restored alias cannot turn one kid into a signing or
+    /// deletion capability for a different live Keystore key.
+    #[tokio::test]
+    async fn restore_rejects_an_alias_substitution() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        plugin
+            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .await
+            .unwrap();
+        plugin
+            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .await
+            .unwrap();
+        let exported = plugin.export_state(&[7u8; 32]).unwrap();
+        let plaintext = crate::state::open(PLUGIN_ID, &[7u8; 32], &exported).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+        let other_alias = json["keys"][1]["alias"].as_str().unwrap().to_string();
+        json["keys"][0]["alias"] = other_alias.into();
+        let modified =
+            crate::state::seal(PLUGIN_ID, &[7u8; 32], &serde_json::to_vec(&json).unwrap()).unwrap();
+        let error =
+            AndroidKeystorePlugin::from_state(Box::new(ArcCallback(fake)), &modified, &[7u8; 32])
+                .await
+                .err()
+                .unwrap();
+        assert!(error.to_string().contains("live Android Keystore"));
+    }
+
+    /// M1: credential-signing keys require per-use biometric or device
+    /// credential authentication and an unlocked device.
+    #[tokio::test]
+    async fn generation_requires_per_use_authentication_and_unlocked_device() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        plugin
+            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .await
+            .unwrap();
+        let keys = fake.keys.lock().unwrap();
+        let key = keys.values().next().unwrap();
+        assert_eq!(
+            key.user_authentication_methods,
+            vec!["biometric".to_string(), "device_credential".to_string()]
+        );
+        assert!(key.unlocked_device_required);
     }
 
     /// `delete_key` removes the plugin's own record AND asks the callback
@@ -1200,12 +1352,22 @@ mod tests {
         assert_eq!(listed[&p384.kid], Algorithm::ES384);
         assert_eq!(listed[&p256.kid], Algorithm::ES256);
 
-        // The key's own algorithm reaches the host, whatever the caller says.
-        for kid in [&p384.kid, &p256.kid] {
+        // M2: the stored algorithm reaches the host; a mismatch is refused
+        // before any host signing operation.
+        for (kid, algorithm) in [(&p384.kid, Algorithm::ES384), (&p256.kid, Algorithm::ES256)] {
             plugin
-                .sign(kid, b"tbs", Algorithm::ES256, &NoAuth, &NoopProgress)
+                .sign(kid, b"tbs", algorithm, &NoAuth, &NoopProgress)
                 .await
                 .unwrap();
+            let wrong = if algorithm == Algorithm::ES256 {
+                Algorithm::ES384
+            } else {
+                Algorithm::ES256
+            };
+            assert!(plugin
+                .sign(kid, b"tbs", wrong, &NoAuth, &NoopProgress)
+                .await
+                .is_err());
         }
         assert_eq!(
             *fake.sign_algorithms.lock().unwrap(),
@@ -1214,9 +1376,11 @@ mod tests {
 
         // Both survive an export/restore with their algorithms.
         let restored = AndroidKeystorePlugin::from_state(
-            Box::new(FakeCallback::new(true)),
-            &plugin.export_state().unwrap(),
+            Box::new(ArcCallback(fake.clone())),
+            &plugin.export_state(&[7u8; 32]).unwrap(),
+            &[7u8; 32],
         )
+        .await
         .unwrap();
         let restored: HashMap<_, _> = restored
             .list_keys()
@@ -1283,24 +1447,18 @@ mod tests {
             }
             serde_json::to_vec(&serde_json::json!({ "keys": [key] })).unwrap()
         };
-        let load = |bytes: Vec<u8>| {
-            AndroidKeystorePlugin::from_state(Box::new(FakeCallback::new(true)), &bytes)
-        };
+        async fn load(bytes: Vec<u8>) -> Result<AndroidKeystorePlugin> {
+            restore(Box::new(FakeCallback::new(true)), &bytes, &[7u8; 32]).await
+        }
 
-        let legacy = load(record(None, "P-256")).unwrap();
-        assert_eq!(
-            legacy.list_keys().await.unwrap()[0].algorithm,
-            Algorithm::ES256
-        );
-        let p384 = load(record(Some("ES384"), "P-384")).unwrap();
-        assert_eq!(
-            p384.list_keys().await.unwrap()[0].algorithm,
-            Algorithm::ES384
-        );
-
-        assert!(load(record(Some("ES384"), "P-256")).is_err());
-        assert!(load(record(None, "P-384")).is_err());
-        assert!(load(record(Some("EdDSA"), "P-256")).is_err());
+        // Even structurally plausible legacy records cannot be restored:
+        // their alias is outside the namespace, their point/kid are invalid,
+        // and no live backend key agrees with them.
+        assert!(load(record(None, "P-256")).await.is_err());
+        assert!(load(record(Some("ES384"), "P-384")).await.is_err());
+        assert!(load(record(Some("ES384"), "P-256")).await.is_err());
+        assert!(load(record(None, "P-384")).await.is_err());
+        assert!(load(record(Some("EdDSA"), "P-256")).await.is_err());
     }
 
     /// Thin `Arc` forwarder so a test can keep its own handle to a

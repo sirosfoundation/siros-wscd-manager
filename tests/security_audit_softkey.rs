@@ -36,10 +36,7 @@ struct SharedBacking {
 impl KeyBackingStore for SharedBacking {
     fn write_container(&self, container: &[u8]) -> std::io::Result<()> {
         if *self.fail_writes.lock().unwrap() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                "injected durable write failure",
-            ));
+            return Err(std::io::Error::other("injected durable write failure"));
         }
         *self.bytes.lock().unwrap() = Some(container.to_vec());
         Ok(())
@@ -121,7 +118,8 @@ fn plaintext_file_backing_refuses_without_development_opt_in() {
             default_plugin: "softkey".into(),
             softkey_keys_file: "/tmp/opencode/should-not-be-created-softkey-keys.json".into(),
             allow_plaintext_softkey_file: false,
-        });
+        })
+        .unwrap();
     let error = manager.register_softkey_plugin().unwrap_err();
     assert!(error.to_string().contains("plaintext softkey file backing"));
 }

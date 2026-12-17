@@ -276,8 +276,6 @@ impl<'a> Fido2Ceremony for AuthCallbackCeremonyAdapter<'a> {
 pub struct R2psPlugin<T: Transport, P: PakeClient> {
     inner: Mutex<R2psClient<T, P>>,
     config: R2psConfig,
-    /// AMR values from the last successful sign operation.
-    last_amr: Mutex<Vec<String>>,
     lifecycle: Mutex<HashMap<String, LifecycleContext>>,
 }
 
@@ -303,7 +301,6 @@ impl<T: Transport + Send + 'static, P: PakeClient + Send + 'static> R2psPlugin<T
         Ok(Self {
             inner: Mutex::new(client),
             config,
-            last_amr: Mutex::new(Vec::new()),
             lifecycle: Mutex::new(HashMap::new()),
         })
     }
@@ -569,11 +566,12 @@ where
         &self,
         kid: &KeyId,
         data: &[u8],
-        _algorithm: Algorithm,
+        algorithm: Algorithm,
         options: &SignOptions,
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<SignOutcome> {
+        Self::require_supported(algorithm, "sign")?;
         options.validate()?;
         if options.require_fresh_user_authentication && self.config.auth_mode == "webauthn" {
             return Err(WscdError::Unsupported {
@@ -601,10 +599,6 @@ where
 
             let ceremony = AuthCallbackCeremonyAdapter::new(auth);
             let result = self.sign_with_sad_sync(&ceremony, kid, data)?;
-            // Record amr: hardware key + proof-of-possession + PIN (SAD implies PIN binding)
-            if let Ok(mut amr) = self.last_amr.lock() {
-                *amr = vec!["hwk".to_string(), "pop".to_string(), "pin".to_string()];
-            }
             let factors = derive_factors(
                 "key_in_remote_wscd",
                 None,
@@ -639,10 +633,6 @@ where
             let result = raw
                 .sign(kid.as_str().as_bytes(), data)
                 .map_err(|e| WscdError::Plugin(format!("R2PS sign failed: {e}")))?;
-            // Record amr: password-authenticated key exchange
-            if let Ok(mut amr) = self.last_amr.lock() {
-                *amr = vec!["pwd".to_string()];
-            }
             let factors = derive_factors(
                 "key_in_remote_wscd",
                 recorder.last_pin(),
@@ -736,16 +726,23 @@ where
         false
     }
 
-    fn security_properties(&self, _kid: &KeyId) -> Result<SecurityProperties> {
-        let amr = self.last_amr.lock().map(|a| a.clone()).unwrap_or_else(|_| {
-            match self.config.auth_mode.as_str() {
-                "webauthn" => vec!["hwk".to_string(), "pop".to_string()],
-                _ => vec!["pwd".to_string()],
-            }
-        });
+    fn security_properties(&self, kid: &KeyId) -> Result<SecurityProperties> {
+        let exists = {
+            let mut client = self.lock_inner();
+            let mut raw = R2psRawSign::new(&mut client);
+            raw.list_keys(&[R2PS_CURVE])
+                .map_err(|e| WscdError::Plugin(format!("R2PS list_keys failed: {e}")))?
+                .iter()
+                .any(|key| key.kid == kid.as_str())
+        };
+        if !exists {
+            return Err(WscdError::KeyNotFound {
+                kid: kid.to_string(),
+            });
+        }
         Ok(SecurityProperties {
             key_storage: KeyStorageType::RemoteHsm,
-            user_authentication: vec!["iso_18045_high".to_string()],
+            user_authentication: vec![],
             // A remote HSM is not a HIGHER tier than a local one — it's
             // just DIFFERENT, and this plugin has zero local, structural
             // evidence to check (see `attestation_chain`, which
@@ -757,7 +754,9 @@ where
             // label its out-of-band provenance actually supports; this
             // plugin just stops pretending to know that itself.
             certification: CertificationLevel::Unattested,
-            amr,
+            // Authentication evidence is exclusively the per-operation
+            // SignOutcome. A global last-sign AMR cannot describe this key.
+            amr: vec![],
         })
     }
 
@@ -1211,6 +1210,19 @@ mod offline_tests {
             assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
 
             let err = plugin
+                .sign_with_factors(
+                    &KeyId("k".into()),
+                    b"data",
+                    algorithm,
+                    &SignOptions::default(),
+                    &StubAuth,
+                    &NoopProgress,
+                )
+                .await
+                .expect_err("M2: sign must reject the mismatched algorithm before I/O");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+
+            let err = plugin
                 .register_lifecycle(
                     &RegisterLifecycleRequest {
                         plugin_id: "r2ps".into(),
@@ -1225,6 +1237,16 @@ mod offline_tests {
                 .expect_err("only ES256");
             assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
         }
+    }
+
+    /// M6: an unknown/unreachable key cannot inherit a global PIN/AMR claim
+    /// or an unconditional iso_18045_high assertion.
+    #[test]
+    fn security_properties_fails_closed_instead_of_reporting_global_amr() {
+        let plugin = plugin(config("webauthn", "wallet.example.com")).unwrap();
+        assert!(plugin
+            .security_properties(&KeyId("unknown-key".into()))
+            .is_err());
     }
 
     #[tokio::test]

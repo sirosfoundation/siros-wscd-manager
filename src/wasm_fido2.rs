@@ -37,8 +37,8 @@ use send_wrapper::SendWrapper;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     AuthenticationExtensionsClientInputs, AuthenticatorAssertionResponse,
-    CredentialCreationOptions, CredentialRequestOptions, PublicKeyCredential,
-    PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor,
+    AuthenticatorAttestationResponse, CredentialCreationOptions, CredentialRequestOptions,
+    PublicKeyCredential, PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor,
     PublicKeyCredentialParameters, PublicKeyCredentialRequestOptions, PublicKeyCredentialRpEntity,
     PublicKeyCredentialType, PublicKeyCredentialUserEntity,
 };
@@ -343,9 +343,26 @@ impl WasmFido2Transport {
 
             let credential_id = Uint8Array::new(&credential.raw_id()).to_vec();
             let generated_key = read_generated_key(&credential.get_client_extension_results())?;
+            let response: AuthenticatorAttestationResponse =
+                credential.response().dyn_into().map_err(|_| {
+                    WscdError::Callback(
+                        "credential.response is not an AuthenticatorAttestationResponse".into(),
+                    )
+                })?;
+            let attestation_object = Uint8Array::new(&response.attestation_object()).to_vec();
+            let (attested_id, credential_public_key_cose, credential_algorithm) =
+                preview_sign_protocol::parse_outer_credential(&attestation_object)?;
+            if attested_id != credential_id {
+                return Err(WscdError::Crypto(
+                    "browser credential ID does not match attested credential data".into(),
+                ));
+            }
 
             Ok(MakeCredentialResult {
                 credential_id,
+                credential_public_key_cose,
+                credential_algorithm,
+                credential_rp_id: rp_id,
                 generated_key,
             })
         })
@@ -371,6 +388,7 @@ impl WasmFido2Transport {
             let opts = PublicKeyCredentialRequestOptions::new(&challenge_array);
             opts.set_rp_id(&rp_id);
             opts.set_allow_credentials(&allow_credentials);
+            opts.set_user_verification(web_sys::UserVerificationRequirement::Required);
 
             let extensions = AuthenticationExtensionsClientInputs::new();
             set_sign_by_credential_extension(&extensions, credential_id, sign)?;
@@ -414,6 +432,31 @@ impl WasmFido2Transport {
                 })?;
             let auth_data = Uint8Array::new(&response.authenticator_data()).to_vec();
             let signature = preview_sign_protocol::extract_previewsign_signature(&auth_data)?;
+            let assertion_signature = Uint8Array::new(&response.signature()).to_vec();
+            let client_data_json = Uint8Array::new(&response.client_data_json()).to_vec();
+            let client_data: serde_json::Value = serde_json::from_slice(&client_data_json)
+                .map_err(|e| WscdError::Crypto(format!("invalid clientDataJSON: {e}")))?;
+            if client_data.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
+                return Err(WscdError::Crypto(
+                    "clientDataJSON type is not webauthn.get".into(),
+                ));
+            }
+            if client_data.get("challenge").and_then(|v| v.as_str())
+                != Some(base64_url(challenge).as_str())
+            {
+                return Err(WscdError::Crypto(
+                    "clientDataJSON challenge mismatch".into(),
+                ));
+            }
+            let expected_origin = web_sys::window()
+                .ok_or_else(|| WscdError::Callback("no window (not running in a browser)".into()))?
+                .location()
+                .origin()
+                .map_err(|e| js_err("read location.origin", e))?;
+            if client_data.get("origin").and_then(|v| v.as_str()) != Some(expected_origin.as_str())
+            {
+                return Err(WscdError::Crypto("clientDataJSON origin mismatch".into()));
+            }
 
             let user_verified = auth_data
                 .get(32)
@@ -428,10 +471,17 @@ impl WasmFido2Transport {
             // guess.
             let verified_factor = crate::webauthn_uvm::parse_uvm_extension(&auth_data)
                 .and_then(|entries| crate::webauthn_uvm::classify_uvm_for_ts12(&entries));
+            if !user_verified {
+                return Err(WscdError::AuthRequired);
+            }
             Ok(SignResult {
                 signature,
                 user_verified,
                 verified_factor,
+                authenticator_data: auth_data,
+                assertion_signature,
+                client_data_json: Some(client_data_json),
+                rp_id: Some(rp_id),
             })
         })
         .await
