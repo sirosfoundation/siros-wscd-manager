@@ -549,10 +549,10 @@ mod tests {
         assert_eq!(listed[0].algorithm, Algorithm::ES384);
     }
 
-    /// ES256 and ES384 keys in one store each sign with their own curve,
-    /// whatever algorithm the caller passes.
+    /// M2: ES256 and ES384 keys coexist, but a mismatched request is
+    /// rejected instead of being mislabeled as the caller's algorithm.
     #[tokio::test]
-    async fn softkey_es256_and_es384_keys_coexist() {
+    async fn softkey_es256_and_es384_keys_coexist_and_reject_mismatches() {
         let plugin = SoftkeyPlugin::new();
         let p256 = plugin
             .generate_key(Algorithm::ES256, &StubAuth, &NoopProgress)
@@ -562,14 +562,22 @@ mod tests {
             .generate_key(Algorithm::ES384, &StubAuth, &NoopProgress)
             .await
             .unwrap();
-        for (kid, len) in [(&p256.kid, 64), (&p384.kid, 96)] {
-            for passed in [Algorithm::ES256, Algorithm::ES384] {
-                let sig = plugin
-                    .sign(kid, b"x", passed, &StubAuth, &NoopProgress)
+        for (kid, stored, wrong, len) in [
+            (&p256.kid, Algorithm::ES256, Algorithm::ES384, 64),
+            (&p384.kid, Algorithm::ES384, Algorithm::ES256, 96),
+        ] {
+            let sig = plugin
+                .sign(kid, b"x", stored, &StubAuth, &NoopProgress)
+                .await
+                .unwrap();
+            assert_eq!(sig.0.len(), len);
+            assert!(
+                plugin
+                    .sign(kid, b"x", wrong, &StubAuth, &NoopProgress)
                     .await
-                    .unwrap();
-                assert_eq!(sig.0.len(), len, "{kid} signed with {passed}");
-            }
+                    .is_err(),
+                "{kid} accepted mismatched {wrong}"
+            );
         }
     }
 

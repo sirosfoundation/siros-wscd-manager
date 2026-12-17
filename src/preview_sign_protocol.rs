@@ -246,22 +246,7 @@ pub fn extract_previewsign_signature(authenticator_data: &[u8]) -> Result<Vec<u8
 /// bytes (`p256::ecdsa::Signature::to_bytes()`'s own format) - this brings
 /// previewSign's output in line with that same contract.
 pub fn der_signature_to_raw(der: &[u8], algorithm: crate::types::Algorithm) -> Result<Vec<u8>> {
-    use crate::types::Algorithm;
-    let invalid =
-        |e: &dyn std::fmt::Display| WscdError::Crypto(format!("invalid DER signature: {e}"));
-    match algorithm {
-        Algorithm::ES256 => p256::ecdsa::Signature::from_der(der)
-            .map(|sig| sig.to_bytes().to_vec())
-            .map_err(|e| invalid(&e)),
-        Algorithm::ES384 => p384::ecdsa::Signature::from_der(der)
-            .map(|sig| sig.to_bytes().to_vec())
-            .map_err(|e| invalid(&e)),
-        Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 | Algorithm::Bls12381G1Schnorr => {
-            Err(WscdError::Crypto(format!(
-                "{algorithm} signatures are not DER-encoded ECDSA"
-            )))
-        }
-    }
+    crate::security::canonicalize_ecdsa_der(der, algorithm)
 }
 
 // ─── Native-transport request building / response parsing ────────────────

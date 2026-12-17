@@ -28,7 +28,7 @@ Pluggable WSCD (Wallet Secure Cryptographic Device) manager for the SIROS EUDI w
 
 | Plugin | Backend | Auth | Status |
 | ------ | ------- | ---- | ------ |
-| `softkey` | Software P-256/P-384/Ed25519 container (host must JWE-encrypt before persisting) | None | ✅ Implemented |
+| `softkey` | Software P-256/P-384/Ed25519 container (export + caller-side privatedata/JWE wrapping is the production persistence contract) | None | ✅ Implemented |
 | `r2ps` | Remote PKCS#11 HSM via R2PS | OPAQUE / WebAuthn | ✅ Implemented (feature-gated) |
 | `fido2` | Yubico previewSign (CTAP2 rawSign) | FIDO2 | ✅ Implemented |
 
@@ -99,7 +99,9 @@ await mgr.keyAlgorithm(swKid);                   // "ES384"
 await mgr.sign(hwKid, data);                     // routed to the plugin that made the key, with its algorithm
 mgr.securityProperties(hwKid).key_storage;       // "hardware"
 
-// Persist both, inside the PRF-sealed private-data container:
+// Production persistence: export the plaintext ONLY into the caller's
+// privatedata-spec/JWE wrapping layer, sealed with passkey-PRF-derived keys.
+// wscd-manager deliberately does not add a second JWE layer.
 const softkeyContainer = mgr.exportContainer();
 const fido2State = mgr.exportFido2State();        // credential handles + public keys, no private material
 ```

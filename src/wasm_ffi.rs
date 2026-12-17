@@ -254,6 +254,7 @@ impl WscdManagerJs {
             .ok_or_else(|| JsError::new("softkey plugin is not a SoftkeyPlugin"))?;
         softkey
             .export_container()
+            .map(|bytes| bytes.to_vec())
             .map_err(|e| JsError::new(&e.to_string()))
     }
 

@@ -23,6 +23,9 @@ bindgen = ["dep:uniffi", "uniffi/cli"]
 # (which have no system OpenSSL) build it from source.
 plugin-softkey = ["josekit", "dep:openssl", "openssl/vendored"]
 plugin-softkey-pure = []  # Softkey without josekit/OpenSSL (for WASM)
+# UNSAFE for production: permits the legacy plaintext softkey file backing.
+# Production persistence is export_container + caller-side privatedata/JWE wrapping.
+dev-plaintext-softkey-file = []
 plugin-r2ps = ["r2ps-client", "dep:ciborium"]
 # previewSign (WebAuthn "sign extension" v4) — shared protocol module in
 # src/preview_sign_protocol.rs, used identically by the native FFI transport

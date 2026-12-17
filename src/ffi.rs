@@ -581,6 +581,11 @@ pub struct FfiWscdConfig {
     /// 2026-11-15). Empty/unset: the historic volatile softkey
     /// (hosts that own durability themselves through export/import).
     pub softkey_keys_file: String,
+    /// Explicit development/test opt-in for the legacy plaintext file above.
+    /// Also requires the non-default `dev-plaintext-softkey-file` build feature.
+    /// Production persistence is `export_softkey_container` followed by the
+    /// caller's privatedata-spec/JWE wrapping with PRF-derived keys.
+    pub allow_plaintext_softkey_file: bool,
 }
 
 // ─── R2PS FFI types (feature-gated) ──────────────────────────────────────────
@@ -1388,7 +1393,10 @@ impl FfiWscdManager {
             } else {
                 std::collections::HashMap::from([(
                     "softkey".to_string(),
-                    serde_json::json!({ "keys_file": config.softkey_keys_file }),
+                    serde_json::json!({
+                        "keys_file": config.softkey_keys_file,
+                        "allow_plaintext": config.allow_plaintext_softkey_file
+                    }),
                 )])
             },
             ..InternalConfig::default()
@@ -1420,8 +1428,25 @@ impl FfiWscdManager {
             .and_then(|v| v.as_str())
             .map(std::path::PathBuf::from)
         {
-            Some(keys_file) => {
-                SoftkeyPlugin::with_keys_file(keys_file).map_err(FfiWscdError::from)?
+            Some(_keys_file) => {
+                let allowed = mgr
+                    .config()
+                    .plugins
+                    .get("softkey")
+                    .and_then(|section| section.get("allow_plaintext"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !allowed {
+                    return Err(FfiWscdError::Plugin {
+                        msg: "plaintext softkey file backing is disabled in production; use export_softkey_container and wrap it with the caller's privatedata/JWE layer".to_string(),
+                    });
+                }
+                #[cfg(not(feature = "dev-plaintext-softkey-file"))]
+                return Err(FfiWscdError::Plugin {
+                    msg: "plaintext softkey file backing requires the non-production dev-plaintext-softkey-file build feature".to_string(),
+                });
+                #[cfg(feature = "dev-plaintext-softkey-file")]
+                SoftkeyPlugin::with_keys_file(_keys_file).map_err(FfiWscdError::from)?
             }
             None => SoftkeyPlugin::new(),
         };
@@ -1670,6 +1695,7 @@ impl FfiWscdManager {
             })?;
         softkey
             .export_container()
+            .map(|bytes| bytes.to_vec())
             .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })
     }
 
@@ -2242,6 +2268,7 @@ mod poison_recovery_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
 
         let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2328,6 +2355,7 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         manager.register_softkey_plugin().unwrap();
 
@@ -2385,6 +2413,7 @@ mod ffi_boundary_tests {
         let restored = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         restored
             .import_softkey_container(manager.export_softkey_container().unwrap())
@@ -2406,6 +2435,7 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         manager.register_softkey_plugin().unwrap();
 
@@ -2457,6 +2487,7 @@ mod ffi_boundary_tests {
         let restored = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         restored
             .import_softkey_container(manager.export_softkey_container().unwrap())
@@ -2481,6 +2512,7 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         manager.register_softkey_plugin().unwrap();
 
@@ -2677,6 +2709,7 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         manager.register_softkey_plugin().unwrap();
 
@@ -2727,6 +2760,7 @@ mod ffi_boundary_tests {
         let restored = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         restored.import_softkey_container(container).unwrap();
         let (auth, progress) = callbacks();
@@ -2782,6 +2816,7 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         manager.register_softkey_plugin().unwrap();
         let (auth, progress) = callbacks();
@@ -2868,6 +2903,7 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         assert!(matches!(
             manager.export_softkey_container(),
@@ -3039,6 +3075,7 @@ mod apple_se_ffi_tests {
         FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "apple-se".into(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         })
     }
 
@@ -3190,6 +3227,7 @@ mod apple_se_ffi_tests {
         let m1 = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "apple-se".into(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         m1.register_apple_secure_enclave_plugin(Box::new(host.clone()))
             .unwrap();
@@ -3207,6 +3245,7 @@ mod apple_se_ffi_tests {
         let m2 = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".into(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         });
         m2.register_softkey_plugin().unwrap();
         m2.register_apple_secure_enclave_plugin_with_state(Box::new(host), exported)
@@ -3315,6 +3354,7 @@ mod describe_authenticator_tests {
         FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".into(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         })
     }
 

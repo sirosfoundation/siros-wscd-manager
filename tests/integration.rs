@@ -127,7 +127,7 @@ mod tests {
         // Rewrite the stored identifier to the sequential form an older
         // build would have produced, export, and load it back.
         let container = legacy.export_container().expect("export failed");
-        let patched = String::from_utf8(container)
+        let patched = String::from_utf8(container.to_vec())
             .expect("container is UTF-8")
             .replace(gen.kid.as_str(), "sw-0");
 
