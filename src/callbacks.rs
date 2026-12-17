@@ -157,6 +157,11 @@ pub trait AndroidKeystoreCallback: Send + Sync {
     /// (StrongBox is P-256 only). The host must generate exactly the key
     /// asked for or fail; the plugin checks the public key's curve.
     ///
+    /// Credential-signing keys are generated with `biometric` and
+    /// `device_credential` per-use methods and `unlocked_device_required=true`.
+    /// The host MUST enforce those generation options and bind any biometric
+    /// prompt to the exact `Signature`/CryptoObject consumed by [`Self::sign`].
+    ///
     /// Returns [`crate::error::WscdError::StrongBoxUnavailable`] specifically
     /// when `strong_box` was requested and this device has none (or cannot
     /// use it now) - `AndroidKeyStoreBackend.StrongBoxUnavailable` on the
@@ -264,6 +269,10 @@ pub trait SecureEnclaveCallback: Send + Sync {
     /// tag namespace). Returns the public key's uncompressed SEC1 (x, y)
     /// coordinates, 32 bytes each.
     async fn generate_key(&self, key_tag: &str) -> Result<SecureEnclavePublicKey>;
+
+    /// Query the current public key for `key_tag`. Restore uses this to
+    /// reconcile imported state before signing or deletion is enabled.
+    async fn public_key(&self, key_tag: &str) -> Result<SecureEnclavePublicKey>;
 
     /// Sign `data` with the Secure Enclave key tagged `key_tag`.
     ///

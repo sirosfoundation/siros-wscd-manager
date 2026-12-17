@@ -6,6 +6,7 @@ use p256::elliptic_curve::Generate;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::callbacks::{AuthCallback, ProgressCallback};
 use crate::error::{Result, WscdError};
@@ -22,11 +23,13 @@ use crate::types::{
     SecurityProperties, Signature,
 };
 
-/// Software-based WSCD plugin that stores keys in a JWE-encrypted container.
+/// Software-based WSCD plugin with an export+wrap persistence contract.
 ///
-/// This replicates the Kotlin JweKeystore approach: keys (ES256, ES384 or
-/// EdDSA, recorded per key) are stored in memory and serialized to an
-/// encrypted container that can be persisted by the host application.
+/// Keys (ES256, ES384 or Ed25519, recorded per key) are serialized as
+/// plaintext ONLY for the caller's privatedata-spec/JWE wrapping layer, which
+/// seals them with passkey-PRF-derived keys. wscd-manager deliberately does
+/// not duplicate that sealing layer. The legacy plaintext file backing is
+/// compiled only for development/tests.
 /// The WSCD's own durable backing for the softkey plugin's key
 /// container. The plugin's process memory is a CACHE of this, never the
 /// source of truth: every mutation ([`WscdPlugin::generate_key`],
@@ -44,9 +47,8 @@ use crate::types::{
 /// implementation's own perspective. Non-file backings (a database row,
 /// an OS keystore, a remote store) implement the same two operations.
 ///
-/// Failures are the implementation's to report; the plugin treats a
-/// failed write-through as non-fatal (the key IS generated and usable
-/// this session) but LOUD, and the next mutation retries.
+/// Write failures fail the mutation. Deletion and lifecycle cleanup never
+/// report unqualified success until the durable snapshot excludes the key.
 pub trait KeyBackingStore: Send + Sync {
     /// The full container as [`SoftkeyPlugin::export_container`] produces
     /// it. Write it durably - atomically, from an observer's
@@ -58,27 +60,47 @@ pub trait KeyBackingStore: Send + Sync {
     fn read_container(&self) -> std::io::Result<Option<Vec<u8>>>;
 }
 
-/// The file backing (`plugins.softkey.keys_file`): the container as a
-/// single file, written tmp-then-rename so a crash mid-write never
-/// leaves a torn or empty store.
+/// Development/test-only plaintext file backing (`plugins.softkey.keys_file`),
+/// written 0600 with file+parent fsync and atomic rename. Never a production
+/// persistence path: use export followed by caller-side privatedata/JWE wrap.
+#[cfg(any(test, feature = "dev-plaintext-softkey-file"))]
 pub struct FileKeyBackingStore {
     path: std::path::PathBuf,
 }
 
+#[cfg(any(test, feature = "dev-plaintext-softkey-file"))]
 impl FileKeyBackingStore {
     pub fn new(path: std::path::PathBuf) -> Self {
         Self { path }
     }
 }
 
+#[cfg(any(test, feature = "dev-plaintext-softkey-file"))]
 impl KeyBackingStore for FileKeyBackingStore {
     fn write_container(&self, container: &[u8]) -> std::io::Result<()> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        use std::io::Write as _;
+
+        let parent = self
+            .path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
         let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, container)?;
-        std::fs::rename(&tmp, &self.path)
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(container)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, &self.path)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
     }
 
     fn read_container(&self) -> std::io::Result<Option<Vec<u8>>> {
@@ -107,17 +129,20 @@ struct SoftkeyState {
     keys: HashMap<String, StoredKey>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredKey {
+    #[zeroize(skip)]
     kid: String,
     /// Serialized by name (`"ES256"`, `"ES384"`, `"EdDSA"`, `"Ed25519"`,
     /// `"Ed448"`), the same strings containers have always held, so older
     /// containers load unchanged. A name this build does not know fails
     /// the load rather than being read as some other algorithm.
+    #[zeroize(skip)]
     algorithm: Algorithm,
     /// Private key, base64url-encoded, in the algorithm's own encoding
     /// (see [`SoftSigningKey`]).
     d: String,
+    #[zeroize(skip)]
     created_at: i64,
 }
 
@@ -155,8 +180,10 @@ impl SoftSigningKey {
     }
 
     fn load(stored: &StoredKey) -> Result<Self> {
-        let d = Base64UrlUnpadded::decode_vec(&stored.d)
-            .map_err(|e| WscdError::Crypto(e.to_string()))?;
+        let d = Zeroizing::new(
+            Base64UrlUnpadded::decode_vec(&stored.d)
+                .map_err(|e| WscdError::Crypto(e.to_string()))?,
+        );
         let invalid = |e: &dyn std::fmt::Display| {
             WscdError::Crypto(format!("invalid {} private key: {e}", stored.algorithm))
         };
@@ -168,7 +195,11 @@ impl SoftSigningKey {
                 .map(|k| Self::P384(k.into()))
                 .map_err(|e| invalid(&e)),
             Algorithm::EdDSA | Algorithm::Ed25519 => {
-                let bytes: [u8; 32] = d.try_into().map_err(|_| invalid(&"expected 32 octets"))?;
+                if d.len() != 32 {
+                    return Err(invalid(&"expected 32 octets"));
+                }
+                let mut bytes = Zeroizing::new([0u8; 32]);
+                bytes.copy_from_slice(&d);
                 Ok(Self::Ed25519(Ed25519SigningKey::from_bytes(&bytes)))
             }
             Algorithm::Bls12381G1Schnorr | Algorithm::Ed448 => Err(WscdError::Unsupported {
@@ -179,12 +210,12 @@ impl SoftSigningKey {
     }
 
     /// The private key in the encoding [`Self::load`] reads.
-    fn secret_bytes(&self) -> Vec<u8> {
-        match self {
+    fn secret_bytes(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(match self {
             Self::P256(k) => k.to_bytes().to_vec(),
             Self::P384(k) => k.to_bytes().to_vec(),
             Self::Ed25519(k) => k.as_bytes().to_vec(),
-        }
+        })
     }
 
     /// Signs `data` (hashed by the algorithm's own digest for ECDSA).
@@ -253,6 +284,12 @@ struct ExportedContainer {
     lifecycle: HashMap<String, LifecycleContext>,
 }
 
+#[derive(Serialize)]
+struct ExportedContainerRef<'a> {
+    keys: Vec<&'a StoredKey>,
+    lifecycle: &'a HashMap<String, LifecycleContext>,
+}
+
 impl SoftkeyPlugin {
     pub fn new() -> Self {
         Self {
@@ -279,41 +316,28 @@ impl SoftkeyPlugin {
     }
 
     /// The file-backed form (`plugins.softkey.keys_file`).
+    #[cfg(any(test, feature = "dev-plaintext-softkey-file"))]
     pub fn with_keys_file(keys_file: std::path::PathBuf) -> Result<Self> {
+        eprintln!(
+            "SECURITY WARNING: plaintext softkey file backing is for development/tests only; production persistence MUST use export_container followed by caller-side privatedata/JWE wrapping"
+        );
         Self::with_backing_store(std::sync::Arc::new(FileKeyBackingStore::new(keys_file)))
     }
 
-    /// The write-through: the full container, to [`Self::backing`].
-    /// Called INSIDE the mutating lock, so the backing never holds a torn
-    /// view. Fail-soft (the key IS generated and usable this session; the
-    /// next mutation retries) but LOUD: eprintln, the plugin's error path
-    /// when no host callback is in flight.
-    fn write_through(&self) {
-        let Some(backing) = &self.backing else { return };
-        // Locks lifecycle before inner - export_container's own order, so
-        // the two can never deadlock against a concurrent call holding
-        // both (register_lifecycle's order matches).
-        let exported = {
-            let lifecycle = self.lock_lifecycle();
-            let state = self.lock_inner();
-            ExportedContainer {
-                keys: state.keys.values().cloned().collect(),
-                lifecycle: lifecycle.clone(),
-            }
+    /// Write the complete prospective state durably, or return an error.
+    /// Mutating callers roll back their in-memory change when this fails, so
+    /// no API reports a deletion or lifecycle cleanup that a restart undoes.
+    fn write_through(&self) -> Result<()> {
+        let Some(backing) = &self.backing else {
+            return Ok(());
         };
-        let bytes = match serde_json::to_vec(&exported) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!(
-                    "softkey: durable write-through failed ({}); the next mutation retries",
-                    WscdError::Serialization(e.to_string())
-                );
-                return;
-            }
-        };
-        if let Err(e) = backing.write_container(&bytes) {
-            eprintln!("softkey: durable write-through failed ({e}); the next mutation retries");
-        }
+        let bytes = self.export_container()?;
+        backing
+            .write_container(&bytes)
+            .map_err(|e| WscdError::UnconfirmedCleanup {
+                plugin: "softkey".to_string(),
+                reason: format!("durable container write failed: {e}"),
+            })
     }
 
     /// Lock `inner`, recovering from poison instead of propagating it - see
@@ -376,14 +400,16 @@ impl SoftkeyPlugin {
         state.keys.keys().map(|k| KeyId(k.clone())).collect()
     }
 
-    pub fn export_container(&self) -> Result<Vec<u8>> {
+    pub fn export_container(&self) -> Result<Zeroizing<Vec<u8>>> {
         let lifecycle = self.lock_lifecycle();
         let state = self.lock_inner();
-        let exported = ExportedContainer {
-            keys: state.keys.values().cloned().collect(),
-            lifecycle: lifecycle.clone(),
+        let exported = ExportedContainerRef {
+            keys: state.keys.values().collect(),
+            lifecycle: &lifecycle,
         };
-        serde_json::to_vec(&exported).map_err(|e| WscdError::Serialization(e.to_string()))
+        serde_json::to_vec(&exported)
+            .map(Zeroizing::new)
+            .map_err(|e| WscdError::Serialization(e.to_string()))
     }
 
     fn now_unix() -> i64 {
@@ -448,16 +474,17 @@ impl WscdPlugin for SoftkeyPlugin {
                 d: d_encoded,
                 created_at: now,
             };
+            if state.keys.contains_key(&kid) {
+                return Err(WscdError::Plugin(format!(
+                    "softkey already contains key {kid}"
+                )));
+            }
             state.keys.insert(kid.clone(), stored);
         }
-        // Durable before the call returns - the WSCD's own store, not a
-        // host's later export (the 2026-11-14 on-device loss: the fold
-        // waited for a flow-completion export, an app restart fell in
-        // the window, and the credential outlived its own bound key -
-        // unrecoverable). AFTER the inner lock drops: write_through
-        // re-locks inner (a caller that held it deadlocked - the
-        // 2026-11-15 CI hang).
-        self.write_through();
+        if let Err(error) = self.write_through() {
+            self.lock_inner().keys.remove(&kid);
+            return Err(error);
+        }
 
         progress.on_progress(OperationProgress::Complete).await;
 
@@ -471,16 +498,10 @@ impl WscdPlugin for SoftkeyPlugin {
         &self,
         kid: &KeyId,
         data: &[u8],
-        _algorithm: Algorithm,
+        algorithm: Algorithm,
         _auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<Signature> {
-        progress
-            .on_progress(OperationProgress::Started {
-                operation: "sign".to_string(),
-            })
-            .await;
-
         let sig_bytes = {
             let state = self.lock_inner();
             let stored = state
@@ -489,9 +510,14 @@ impl WscdPlugin for SoftkeyPlugin {
                 .ok_or_else(|| WscdError::KeyNotFound {
                     kid: kid.to_string(),
                 })?;
-
+            crate::security::require_algorithm(stored.algorithm, algorithm)?;
             SoftSigningKey::load(stored)?.sign(data)
         };
+        progress
+            .on_progress(OperationProgress::Started {
+                operation: "sign".to_string(),
+            })
+            .await;
 
         progress.on_progress(OperationProgress::Complete).await;
 
@@ -519,19 +545,19 @@ impl WscdPlugin for SoftkeyPlugin {
 
     async fn delete_key(&self, kid: &KeyId) -> Result<()> {
         let mut state = self.lock_inner();
-        state
+        let removed = state
             .keys
             .remove(kid.as_str())
             .ok_or_else(|| WscdError::KeyNotFound {
                 kid: kid.to_string(),
             })?;
         drop(state);
-        // The deletion's write-through: a deleted key leaves the durable
-        // store before the call returns (same invariant, the removal
-        // half) - or a restart resurrects a key its own plugin reports
-        // gone. AFTER the inner lock drops: write_through re-locks inner
-        // (a caller that held it deadlocked - the 2026-11-15 CI hang).
-        self.write_through();
+        if let Err(error) = self.write_through() {
+            self.lock_inner()
+                .keys
+                .insert(kid.as_str().to_string(), removed);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -619,20 +645,24 @@ impl WscdPlugin for SoftkeyPlugin {
     ) -> Result<RegistrationOutcome> {
         let generated = self.generate_key(request.algorithm, auth, progress).await?;
         let now = Self::now_unix();
-        let mut lifecycle = self.lock_lifecycle();
-        Ok(crate::plugins::register_lifecycle_context(
-            &mut lifecycle,
-            &request.context_id,
-            request.factor_kind,
-            generated.kid,
-            now,
-            |stale_ids| {
-                let mut state = self.lock_inner();
-                for stale_kid in stale_ids {
-                    state.keys.remove(stale_kid.as_str());
-                }
-            },
-        ))
+        let outcome = {
+            let mut lifecycle = self.lock_lifecycle();
+            crate::plugins::register_lifecycle_context(
+                &mut lifecycle,
+                &request.context_id,
+                request.factor_kind,
+                generated.kid,
+                now,
+                |stale_ids| {
+                    let mut state = self.lock_inner();
+                    for stale_kid in stale_ids {
+                        state.keys.remove(stale_kid.as_str());
+                    }
+                },
+            )
+        };
+        self.write_through()?;
+        Ok(outcome)
     }
 
     async fn activate_lifecycle(
@@ -642,8 +672,11 @@ impl WscdPlugin for SoftkeyPlugin {
         _progress: &dyn ProgressCallback,
     ) -> Result<ActivationOutcome> {
         let now = Self::now_unix();
-        let mut lifecycle = self.lock_lifecycle();
-        crate::plugins::activate_lifecycle_context(&mut lifecycle, &request.context_id, now)?;
+        {
+            let mut lifecycle = self.lock_lifecycle();
+            crate::plugins::activate_lifecycle_context(&mut lifecycle, &request.context_id, now)?;
+        }
+        self.write_through()?;
         Ok(ActivationOutcome {
             context_id: request.context_id.clone(),
             state: LifecycleState::Active,
@@ -658,19 +691,23 @@ impl WscdPlugin for SoftkeyPlugin {
     ) -> Result<RotationOutcome> {
         let generated = self.generate_key(request.algorithm, auth, progress).await?;
         let now = Self::now_unix();
-        let mut lifecycle = self.lock_lifecycle();
-        let ctx = crate::plugins::rotate_lifecycle_push_key(
-            &mut lifecycle,
-            &request.context_id,
-            generated.kid,
-            now,
-        )?;
+        let state = {
+            let mut lifecycle = self.lock_lifecycle();
+            crate::plugins::rotate_lifecycle_push_key(
+                &mut lifecycle,
+                &request.context_id,
+                generated.kid,
+                now,
+            )?
+            .state
+        };
         // Unlike r2ps/fido2_sign, rotation here does not reset `state`: a
         // context that was Active stays Active straight through a key
         // rotation - see `rotate_lifecycle_push_key`'s doc comment.
+        self.write_through()?;
         Ok(RotationOutcome {
             context_id: request.context_id.clone(),
-            state: ctx.state,
+            state,
         })
     }
 
@@ -696,12 +733,15 @@ impl WscdPlugin for SoftkeyPlugin {
             }
         }
         let now = Self::now_unix();
-        let mut lifecycle = self.lock_lifecycle();
-        if let Some(ctx) = lifecycle.get_mut(&request.context_id) {
-            ctx.state = LifecycleState::Destroyed;
-            ctx.updated_at = now;
-            ctx.key_ids.clear();
+        {
+            let mut lifecycle = self.lock_lifecycle();
+            if let Some(ctx) = lifecycle.get_mut(&request.context_id) {
+                ctx.state = LifecycleState::Destroyed;
+                ctx.updated_at = now;
+                ctx.key_ids.clear();
+            }
         }
+        self.write_through()?;
         Ok(DestructionOutcome {
             context_id: request.context_id.clone(),
             state: LifecycleState::Destroyed,
@@ -882,7 +922,7 @@ mod container_persistence_tests {
             .unwrap();
         let container = plugin.export_container().unwrap();
         // Rewrite the stored kid to what an older build would have minted.
-        let rewritten = String::from_utf8(container).unwrap().replace(
+        let rewritten = String::from_utf8(container.to_vec()).unwrap().replace(
             generated.kid.as_str(),
             "sw-0123456789abcdef0123456789abcdef",
         );

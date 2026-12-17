@@ -19,6 +19,7 @@ use crate::types::{
 /// 1. Per-key binding (config `key_bindings`)
 /// 2. Per-operation default (config `operation_defaults`)
 /// 3. Global default plugin (config `default_plugin`)
+#[derive(Clone)]
 pub struct WscdManager {
     config: WscdConfig,
     plugins: HashMap<String, Arc<dyn WscdPlugin>>,
