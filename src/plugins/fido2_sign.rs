@@ -1035,20 +1035,9 @@ impl WscdPlugin for Fido2SignPlugin {
     fn security_properties(&self, kid: &KeyId) -> Result<SecurityProperties> {
         let state = self.lock_state();
         let _key = Self::find_key(&state, kid)?;
-        // FIDO2 authenticator — hardware-backed key either way
-        // (`KeyStorageType::Hardware` is about WHERE the key material lives,
-        // never in question for this plugin). `certification` instead
-        // depends on what the authenticator's OWN attestation object
-        // actually proved at generation time (see
-        // `has_dedicated_hardware_chain`'s doc comment): a real `x5c` chain
-        // means a genuine hardware authenticator asserted its identity, and
-        // FIDO2 hardware authenticators carrying one are virtually always a
-        // dedicated secure element (never a shared-TEE device) — so that
-        // case is `AttestedDedicatedHardware`. A `"none"`/self-attestation
-        // statement (or no attestation object at all) proves nothing
-        // independently checkable, so it is `Unattested`.
-        // H1: no local attestation-chain/signature/AAGUID verification exists,
-        // so previewSign never satisfies either attested assurance level.
+        // The raw attestation object remains available to a relying party,
+        // but no local chain/signature/AAGUID verification exists. Therefore
+        // previewSign never satisfies either attested assurance level (H1).
         let certification = CertificationLevel::Unattested;
         Ok(SecurityProperties {
             key_storage: KeyStorageType::Hardware,

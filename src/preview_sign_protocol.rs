@@ -594,42 +594,11 @@ fn get_value_by_text<'a>(map: &'a [(Value, Value)], key: &str) -> Option<&'a Val
         .map(|(_, v)| v)
 }
 
-/// Whether a generated key's attestation object — the CTAP2
-/// `authenticatorMakeCredential`-response-shaped CBOR this module stores
-/// verbatim as [`GeneratedKey::attestation_object`] (integer keys: `1` =
-/// `fmt`, `2` = `authData`, `3` = `attStmt`) — carries a genuine
-/// manufacturer-issued certificate chain, as opposed to a `"none"` format or
-/// bare self-attestation statement with nothing independently checkable in
-/// it.
-///
-/// This checks `attStmt`'s own `x5c` member being present and non-empty,
-/// NOT the `fmt` string alone: WebAuthn §8.2's "packed" attestation
-/// statement format is explicitly allowed to carry EITHER a real `x5c` chain
-/// OR bare self-attestation (an `alg` + `sig` pair over the credential's own
-/// key, no `x5c` at all) — so the format name by itself cannot distinguish
-/// the two, and the member actually present or absent is what does. Any
-/// parse failure (truncated/malformed CBOR, unexpected shape, no `attStmt`)
-/// is treated the same as "no chain" — fail closed, consistent with this
-/// crate's certification-level philosophy (see `CertificationLevel`'s own
-/// doc comment, `crate::types`) of crediting hardware evidence only when it
-/// is actually, structurally present.
-///
-/// ONE EXCEPTION, in the other direction: the `"android-key"` format's
-/// `x5c` chain is NOT, by itself, enough to tell a StrongBox-backed key from
-/// a TEE-backed one — both produce a real, verifiable certificate chain
-/// rooted the same way; only the certificate's own KeyMint
-/// `attestationSecurityLevel` extension (OID `1.3.6.1.4.1.11129.2.1.17`)
-/// says which, and this crate does not parse X.509 extensions. This matters
-/// for real input here, not just in theory: this plugin's CTAP2 transport
-/// (BLE/NFC/USB) can reach an Android phone acting as a roaming
-/// hybrid/caBLE authenticator, whose own on-device attestation can
-/// legitimately be `"android-key"`+TEE-backed (no StrongBox on that
-/// device). Crediting that as `AttestedDedicatedHardware` would be
-/// exactly the "trust self-reported capability" failure mode this
-/// crate's certification redesign exists to avoid — so `"android-key"`
-/// fails closed to "no chain" here unconditionally, pending real
-/// certificate-extension parsing (tracked separately, not done in this
-/// function).
+/// Whether previewSign attestation has been cryptographically verified as
+/// dedicated hardware. Always `false`: structural `x5c` presence is not
+/// verification. The raw object remains available for a relying party, but
+/// local assurance requires signature/challenge/generated-key verification,
+/// an X.509 chain to deployment trust roots, and AAGUID/model policy.
 pub fn attestation_object_has_dedicated_hardware_chain(_attestation_object: &[u8]) -> bool {
     // Structural x5c presence is NOT attestation verification. Until this
     // crate verifies the attestation signature and challenge, binds the

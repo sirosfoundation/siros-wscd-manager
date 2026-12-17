@@ -126,7 +126,7 @@ fn plaintext_file_backing_refuses_without_development_opt_in() {
 
 /// M5/C1 defense in depth: when the development file backing is explicitly
 /// enabled, its atomic output is owner-only rather than umask-dependent.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "dev-plaintext-softkey-file"))]
 #[test]
 fn development_file_backing_uses_owner_only_permissions() {
     use siros_wscd_manager::plugins::softkey::FileKeyBackingStore;

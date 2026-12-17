@@ -90,7 +90,8 @@ come in through the FIDO2 previewSign plugin over the browser's WebAuthn API:
 
 ```js
 const mgr = new WscdManagerJs();                 // plugins: ["softkey"]
-mgr.registerFido2();                             // or registerFido2WithState(savedBlob)
+const stateKey = /* 32-byte key supplied by the caller's protected state layer */;
+mgr.registerFido2();                             // or registerFido2WithState(savedBlob, stateKey)
 mgr.pluginIds();                                 // ["fido2", "softkey"]
 
 const swKid = await mgr.generateKey("ES384");    // softkey (the default): "ES256", "ES384", "Ed25519" or the legacy "EdDSA"
@@ -103,8 +104,14 @@ mgr.securityProperties(hwKid).key_storage;       // "hardware"
 // privatedata-spec/JWE wrapping layer, sealed with passkey-PRF-derived keys.
 // wscd-manager deliberately does not add a second JWE layer.
 const softkeyContainer = mgr.exportContainer();
-const fido2State = mgr.exportFido2State();        // credential handles + public keys, no private material
+const fido2State = mgr.exportFido2State(stateKey); // AEAD-sealed handles + public keys
 ```
+
+The legacy `plugins.softkey.keys_file` plaintext path is unavailable in normal
+builds. It exists only for development/tests with BOTH the non-default
+`dev-plaintext-softkey-file` feature and the explicit
+`allow_plaintext_softkey_file` config opt-in; enabling it emits a loud security
+warning. It is not a production alternative to export+wrap.
 
 ## Building
 
@@ -145,7 +152,7 @@ src/
 
 | Feature | Default | Description |
 | ------- | :-----: | ----------- |
-| `plugin-softkey` | ✅ | Software key store (JWE-encrypted P-256/P-384/Ed25519 container) |
+| `plugin-softkey` | ✅ | Software key store (P-256/P-384/Ed25519; caller seals the exported container) |
 | `plugin-r2ps` | | Remote PKCS#11 HSM signing via [r2ps-client](https://github.com/sirosfoundation/r2ps-client) |
 | `plugin-fido2` | | Yubico previewSign / CTAP2 rawSign |
 

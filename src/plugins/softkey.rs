@@ -23,11 +23,13 @@ use crate::types::{
     SecurityProperties, Signature,
 };
 
-/// Software-based WSCD plugin that stores keys in a JWE-encrypted container.
+/// Software-based WSCD plugin with an export+wrap persistence contract.
 ///
-/// This replicates the Kotlin JweKeystore approach: keys (ES256, ES384 or
-/// EdDSA, recorded per key) are stored in memory and serialized to an
-/// encrypted container that can be persisted by the host application.
+/// Keys (ES256, ES384 or Ed25519, recorded per key) are serialized as
+/// plaintext ONLY for the caller's privatedata-spec/JWE wrapping layer, which
+/// seals them with passkey-PRF-derived keys. wscd-manager deliberately does
+/// not duplicate that sealing layer. The legacy plaintext file backing is
+/// compiled only for development/tests.
 /// The WSCD's own durable backing for the softkey plugin's key
 /// container. The plugin's process memory is a CACHE of this, never the
 /// source of truth: every mutation ([`WscdPlugin::generate_key`],
@@ -45,9 +47,8 @@ use crate::types::{
 /// implementation's own perspective. Non-file backings (a database row,
 /// an OS keystore, a remote store) implement the same two operations.
 ///
-/// Failures are the implementation's to report; the plugin treats a
-/// failed write-through as non-fatal (the key IS generated and usable
-/// this session) but LOUD, and the next mutation retries.
+/// Write failures fail the mutation. Deletion and lifecycle cleanup never
+/// report unqualified success until the durable snapshot excludes the key.
 pub trait KeyBackingStore: Send + Sync {
     /// The full container as [`SoftkeyPlugin::export_container`] produces
     /// it. Write it durably - atomically, from an observer's
@@ -59,19 +60,22 @@ pub trait KeyBackingStore: Send + Sync {
     fn read_container(&self) -> std::io::Result<Option<Vec<u8>>>;
 }
 
-/// The file backing (`plugins.softkey.keys_file`): the container as a
-/// single file, written tmp-then-rename so a crash mid-write never
-/// leaves a torn or empty store.
+/// Development/test-only plaintext file backing (`plugins.softkey.keys_file`),
+/// written 0600 with file+parent fsync and atomic rename. Never a production
+/// persistence path: use export followed by caller-side privatedata/JWE wrap.
+#[cfg(any(test, feature = "dev-plaintext-softkey-file"))]
 pub struct FileKeyBackingStore {
     path: std::path::PathBuf,
 }
 
+#[cfg(any(test, feature = "dev-plaintext-softkey-file"))]
 impl FileKeyBackingStore {
     pub fn new(path: std::path::PathBuf) -> Self {
         Self { path }
     }
 }
 
+#[cfg(any(test, feature = "dev-plaintext-softkey-file"))]
 impl KeyBackingStore for FileKeyBackingStore {
     fn write_container(&self, container: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
