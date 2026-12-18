@@ -97,7 +97,7 @@ export class WscdManager {
     return this.generated(await this.inner.generateKeyWithPlugin(pluginId, algorithm));
   }
 
-  async sign(kid: string, data: Uint8Array): Promise<Uint8Array> {
+  sign(kid: string, data: Uint8Array): Promise<Uint8Array> {
     return this.inner.sign(kid, data);
   }
 
@@ -105,7 +105,7 @@ export class WscdManager {
     return await this.inner.listKeys() as KeyInfo[];
   }
 
-  async deleteKey(kid: string): Promise<void> { return this.inner.deleteKey(kid); }
+  deleteKey(kid: string): Promise<void> { return this.inner.deleteKey(kid); }
   async exportPublicKey(kid: string): Promise<JsonWebKey> {
     return await this.inner.exportPublicKey(kid) as JsonWebKey;
   }

@@ -148,7 +148,7 @@ jobs:
               --repository "$GITHUB_REPOSITORY" \
               --version "$PKG_VERSION" \
               --actor "$GITHUB_ACTOR" \
-              "$AAR" "$POM"
+              aar pom
           fi
       # Maven Central too, so a consumer of the SIROS SDK needs no GitHub
       # Packages token for this crate. The action (POM completion, sources

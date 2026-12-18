@@ -5,6 +5,8 @@ import argparse
 import base64
 import hashlib
 import os
+import pathlib
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -27,25 +29,34 @@ def remote_sha256(url: str, actor: str, token: str) -> str:
     return digest.hexdigest()
 
 
-def local_sha256(path: str) -> str:
+def local_sha256(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
-    with open(path, "rb") as artifact:
+    with path.open("rb") as artifact:
         for chunk in iter(lambda: artifact.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
 
 
 def verify(repository: str, version: str, actor: str, token: str, artifacts: list[str]) -> None:
+    # Never open a caller-supplied path. The workflow may select only "aar"
+    # and "pom"; both local filenames are derived here under fixed target/.
+    if re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) is None:
+        raise ValueError("invalid GitHub repository")
+    if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", version) is None:
+        raise ValueError("invalid package version")
     base = (
         f"https://maven.pkg.github.com/{repository}/org/siros/"
         f"siros-wscd-manager/{version}"
     )
-    for path in artifacts:
-        extension = os.path.splitext(path)[1]
-        if extension not in (".aar", ".pom"):
-            raise ValueError(f"unsupported release artifact type: {path}")
-        name = f"siros-wscd-manager-{version}{extension}"
-        expected = local_sha256(path)
+    for extension in artifacts:
+        if extension == "aar":
+            local_name = f"siros_wscd_manager-{version}.aar"
+        elif extension == "pom":
+            local_name = f"siros-wscd-manager-{version}.pom"
+        else:
+            raise ValueError(f"unsupported release artifact type: {extension}")
+        name = f"siros-wscd-manager-{version}.{extension}"
+        expected = local_sha256(pathlib.Path("target") / local_name)
         actual = remote_sha256(f"{base}/{name}", actor, token)
         if actual != expected:
             raise ValueError(
@@ -61,14 +72,14 @@ def main() -> int:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--version", required=True)
     parser.add_argument("--actor", required=True)
-    parser.add_argument("artifacts", nargs="+")
+    parser.add_argument("artifacts", nargs="+", choices=("aar", "pom"))
     args = parser.parse_args()
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
         parser.error("GITHUB_TOKEN is required")
     try:
         verify(args.repository, args.version, args.actor, token, args.artifacts)
-    except (OSError, ValueError, urllib.error.URLError) as error:
+    except (OSError, ValueError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
     return 0

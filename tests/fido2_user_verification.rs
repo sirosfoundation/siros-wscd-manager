@@ -64,10 +64,12 @@ impl Ctap2Transport for BrowserLikeTransport {
     }
 }
 
-fn sealed_state(plaintext: &[u8]) -> Vec<u8> {
-    let key = [7u8; 32];
+fn sealed_state(plaintext: &[u8]) -> (Vec<u8>, [u8; 32]) {
+    let mut key = [0u8; 32];
+    let mut nonce = [0u8; 12];
+    rand::fill(&mut key);
+    rand::fill(&mut nonce);
     let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
-    let nonce = [0u8; 12];
     let nonce_ref: &Nonce<aes_gcm::aead::consts::U12> = (&nonce).into();
     let ciphertext = cipher
         .encrypt(
@@ -78,12 +80,13 @@ fn sealed_state(plaintext: &[u8]) -> Vec<u8> {
             },
         )
         .unwrap();
-    serde_json::to_vec(&serde_json::json!({
+    let encoded = serde_json::to_vec(&serde_json::json!({
         "version": 1,
         "nonce": nonce,
         "ciphertext": ciphertext,
     }))
-    .unwrap()
+    .unwrap();
+    (encoded, key)
 }
 
 fn key_material() -> (String, Vec<u8>, Vec<u8>) {
@@ -121,13 +124,14 @@ fn plugin(user_verified: bool, calls: Arc<Mutex<usize>>) -> Fido2SignPlugin {
         }],
         "lifecycle": {}
     });
+    let (state, key) = sealed_state(&serde_json::to_vec(&state).expect("state JSON"));
     Fido2SignPlugin::from_state(
         Box::new(BrowserLikeTransport {
             user_verified,
             calls,
         }),
-        &sealed_state(&serde_json::to_vec(&state).expect("state JSON")),
-        &[7u8; 32],
+        &state,
+        &key,
     )
     .expect("valid stored key")
 }

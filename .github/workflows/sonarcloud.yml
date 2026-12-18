@@ -61,4 +61,6 @@ jobs:
             -Dsonar.projectKey=${{ github.repository_owner }}_${{ github.event.repository.name }}
             -Dsonar.rust.lcov.reportPaths=lcov.info
             -Dsonar.exclusions=lcov.info,target/**
-            -Dsonar.coverage.exclusions=src/wasm_ffi.rs,src/wasm_fido2.rs
+            # Native llvm-cov cannot measure the browser/TypeScript or the
+            # Python release helper; those have their own suites in CI.
+            -Dsonar.coverage.exclusions=src/wasm_ffi.rs,src/wasm_fido2.rs,typescript/**,tests/**,.github/scripts/**
