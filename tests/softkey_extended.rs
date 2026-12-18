@@ -364,14 +364,36 @@ mod tests {
             .await
             .expect("rotate");
 
-        // After rotation the context should still be active
-        assert_eq!(rotated.state, LifecycleState::Active);
+        // Rotation replaces the key and therefore returns every lifecycle
+        // plugin to Registered; softkey must not bypass re-activation by
+        // keeping an Active context alive (#143).
+        assert_eq!(rotated.state, LifecycleState::Registered);
 
         let status = manager
             .lifecycle_status("softkey", ctx)
             .await
             .expect("status after rotate");
-        assert_eq!(status.state, LifecycleState::Active);
+        assert_eq!(status.state, LifecycleState::Registered);
+
+        manager
+            .activate_lifecycle(
+                &ActivateLifecycleRequest {
+                    plugin_id: "softkey".into(),
+                    context_id: ctx.into(),
+                },
+                &auth,
+                &progress,
+            )
+            .await
+            .expect("the rotated context can be explicitly reactivated");
+        assert_eq!(
+            manager
+                .lifecycle_status("softkey", ctx)
+                .await
+                .expect("status after reactivation")
+                .state,
+            LifecycleState::Active
+        );
 
         // Tear down
         manager

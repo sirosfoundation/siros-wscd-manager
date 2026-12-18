@@ -665,12 +665,14 @@ impl WscdPlugin for SoftkeyPlugin {
             generated.kid,
             now,
         )?;
-        // Unlike r2ps/fido2_sign, rotation here does not reset `state`: a
-        // context that was Active stays Active straight through a key
-        // rotation - see `rotate_lifecycle_push_key`'s doc comment.
+        // Rotation installs a new key, so the context must be explicitly
+        // activated again before it is used. Match fido2_sign and r2ps:
+        // leaving softkey Active here would bypass that re-activation gate.
+        ctx.state = LifecycleState::Registered;
+
         Ok(RotationOutcome {
             context_id: request.context_id.clone(),
-            state: ctx.state,
+            state: LifecycleState::Registered,
         })
     }
 
