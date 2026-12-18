@@ -30,7 +30,7 @@ plugin-r2ps = ["r2ps-client", "dep:ciborium"]
 # previewSign (WebAuthn "sign extension" v4) — shared protocol module in
 # src/preview_sign_protocol.rs, used identically by the native FFI transport
 # bridge and the WASM browser transport.
-plugin-fido2 = ["dep:ciborium", "dep:hkdf", "dep:hmac", "dep:aes", "dep:cbc", "dep:unicode-normalization", "dep:num-bigint", "p256/ecdh"]
+plugin-fido2 = ["dep:ciborium", "dep:hkdf", "dep:hmac", "dep:aes", "dep:cbc", "dep:unicode-normalization", "dep:num-bigint", "dep:x509-cert", "p256/ecdh"]
 # Android Keystore plugin: the host app (siros-sdk-kotlin) owns every
 # platform call (android.security.keystore.*); this crate owns the
 # StrongBox/TEE best-effort decision tree and WSCD plumbing. No extra
@@ -99,6 +99,9 @@ r2ps-client = { git = "https://github.com/sirosfoundation/r2ps-client.git", opti
 # CBOR/COSE decoding for the previewSign protocol module. Pure Rust, no_std-
 # friendly — builds cleanly on wasm32 as well as native targets.
 ciborium = { version = "0.2", optional = true }
+# Android Key Attestation: fido2_sign distinguishes StrongBox from a TEE by
+# parsing attestationSecurityLevel from the leaf certificate's KeyDescription.
+x509-cert = { version = "0.3", default-features = false, features = ["std"], optional = true }
 # CTAP2 ClientPin/PinUvAuthProtocol (getKeyAgreement/getPinUvAuthToken):
 # ECDH key agreement (p256/ecdh), shared-secret key derivation (sha2/hkdf),
 # pinHashEnc/pinUvAuthToken encryption (aes/cbc), pinUvAuthParam (hmac).

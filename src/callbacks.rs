@@ -232,9 +232,10 @@ pub trait AndroidKeystoreCallback: Send + Sync {
 /// 2026-10-29, see
 /// [issue #134](https://github.com/sirosfoundation/siros-wscd-manager/issues/134)):
 /// keys are generated via plain `SecureEnclave.P256.Signing.PrivateKey` + a
-/// Keychain tag, with NO per-key attestation chain. The resulting plugin's
-/// `attestation_chain()` always returns `Ok(None)`, and
-/// `security_properties().certification` reports `CertificationLevel::Unattested`
+/// Keychain tag, with NO per-key attestation chain. Without App Attest the
+/// resulting plugin's `attestation_chain()` returns `Ok(None)`; with it, the
+/// chain carries lower-tier assertion evidence (#140).
+/// `security_properties().certification` remains `CertificationLevel::Unattested`
 /// - an honest reflection that nothing here cryptographically proves the key
 /// is Secure-Enclave-resident beyond the OS API's own (unattested)
 /// guarantee. This is final, not a gap awaiting a future release:
@@ -257,10 +258,10 @@ pub trait AndroidKeystoreCallback: Send + Sync {
 /// already proven elsewhere in this program (`go-wallet-backend`'s
 /// `internal/service/app_attest_assertion.go`, used for the WIA instance
 /// key, reported at a deliberately lower `secure_enclave_asserted` tier).
-/// Porting that pattern to `apple-se`'s keys is real, buildable follow-up
-/// work, tracked separately as
-/// [issue #140](https://github.com/sirosfoundation/siros-wscd-manager/issues/140)
-/// - not implemented by this trait today.
+/// That pattern is implemented by [`Self::assert_key`] for `apple-se` keys
+/// ([issue #140](https://github.com/sirosfoundation/siros-wscd-manager/issues/140)).
+/// It produces assertion evidence only and does not alter the permanent
+/// no-per-key-attestation decision above.
 #[cfg(feature = "plugin-apple-se")]
 #[async_trait]
 pub trait SecureEnclaveCallback: Send + Sync {
@@ -289,6 +290,34 @@ pub trait SecureEnclaveCallback: Send + Sync {
 
     /// Delete the Secure Enclave key tagged `key_tag` from the Keychain.
     async fn delete_key(&self, key_tag: &str) -> Result<()>;
+
+    /// Ask the device's existing App Attest key to sign `client_data_hash`
+    /// with `DCAppAttestService.generateAssertion`. This asserts a separate
+    /// Secure Enclave key's binding; it is not per-key attestation.
+    ///
+    /// The default is `Unsupported`: devices without a provisioned WIA App
+    /// Attest key (or with App Attest disabled) degrade to no evidence. Host
+    /// implementations must use `Unsupported` for that expected absence;
+    /// transient assertion failures remain errors.
+    async fn assert_key(
+        &self,
+        _key_tag: &str,
+        _client_data_hash: &[u8],
+    ) -> Result<AppAttestAssertion> {
+        Err(crate::error::WscdError::Unsupported {
+            plugin: "apple-se".to_string(),
+            op: "App Attest assertion (no provisioned App Attest key)".to_string(),
+        })
+    }
+}
+
+/// An App Attest assertion and the identifier of the once-per-install App
+/// Attest key whose public key the verifier recorded at WIA attestation.
+#[cfg(feature = "plugin-apple-se")]
+#[derive(Debug, Clone)]
+pub struct AppAttestAssertion {
+    pub key_id: Vec<u8>,
+    pub assertion: Vec<u8>,
 }
 
 /// Public key material returned by [`SecureEnclaveCallback::generate_key`].

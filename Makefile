@@ -51,7 +51,7 @@ ANDROID_TARGETS := aarch64-linux-android armv7-linux-androideabi x86_64-linux-an
 # two features that compile to nothing reachable on the other platform.
 FEATURES ?= --features plugin-softkey,plugin-r2ps,plugin-fido2,plugin-android-keystore,plugin-apple-se
 
-.PHONY: all bindings ios android xcframework aar pom publish-local clean check-bindings
+.PHONY: all bindings ios android xcframework aar pom publish-local clean check-bindings wasm-typescript
 
 all: bindings
 
@@ -199,6 +199,12 @@ publish-local: aar pom
 	cp $(BUILD_DIR)/$(MAVEN_ARTIFACT)-$(VERSION).pom \
 	   $(MAVEN_LOCAL_DIR)/$(MAVEN_ARTIFACT)-$(VERSION).pom
 	@echo "Installed to $(MAVEN_LOCAL_DIR)"
+# ── TypeScript wrapper (run after `wasm-pack build`, which supplies pkg/) ──
+
+wasm-typescript:
+	npm --prefix typescript ci
+	npm --prefix typescript run build
+
 # ── CI helper: verify bindings are up-to-date ───────────────────────
 
 check-bindings: bindings

@@ -37,10 +37,11 @@ use send_wrapper::SendWrapper;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     AuthenticationExtensionsClientInputs, AuthenticatorAssertionResponse,
-    AuthenticatorAttestationResponse, CredentialCreationOptions, CredentialRequestOptions,
-    PublicKeyCredential, PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor,
-    PublicKeyCredentialParameters, PublicKeyCredentialRequestOptions, PublicKeyCredentialRpEntity,
-    PublicKeyCredentialType, PublicKeyCredentialUserEntity,
+    AuthenticatorAttestationResponse, AuthenticatorSelectionCriteria, CredentialCreationOptions,
+    CredentialRequestOptions, PublicKeyCredential, PublicKeyCredentialCreationOptions,
+    PublicKeyCredentialDescriptor, PublicKeyCredentialParameters,
+    PublicKeyCredentialRequestOptions, PublicKeyCredentialRpEntity, PublicKeyCredentialType,
+    PublicKeyCredentialUserEntity, UserVerificationRequirement,
 };
 
 use crate::callbacks::Ctap2Transport;
@@ -323,6 +324,10 @@ impl WasmFido2Transport {
                 &user,
             );
 
+            let authenticator_selection = AuthenticatorSelectionCriteria::new();
+            authenticator_selection.set_user_verification(UserVerificationRequirement::Required);
+            opts.set_authenticator_selection(&authenticator_selection);
+
             let extensions = AuthenticationExtensionsClientInputs::new();
             set_generate_key_extension(&extensions, &generate_key.algorithms)?;
             opts.set_extensions(&extensions);
@@ -388,7 +393,11 @@ impl WasmFido2Transport {
             let opts = PublicKeyCredentialRequestOptions::new(&challenge_array);
             opts.set_rp_id(&rp_id);
             opts.set_allow_credentials(&allow_credentials);
-            opts.set_user_verification(web_sys::UserVerificationRequirement::Required);
+            // Do not allow a browser/authenticator to satisfy this operation
+            // with presence only. The response is checked independently in
+            // Fido2SignPlugin::sign_inner, so UV=0 is refused even if a client
+            // ignores this request (#105).
+            opts.set_user_verification(UserVerificationRequirement::Required);
 
             let extensions = AuthenticationExtensionsClientInputs::new();
             set_sign_by_credential_extension(&extensions, credential_id, sign)?;

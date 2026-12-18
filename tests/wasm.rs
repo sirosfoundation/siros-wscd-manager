@@ -10,7 +10,7 @@
 #![cfg(all(target_arch = "wasm32", feature = "wasm"))]
 
 use siros_wscd_manager::wasm_ffi::WscdManagerJs;
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::*;
 
 wasm_bindgen_test_configure!(run_in_browser);
@@ -285,4 +285,84 @@ async fn ed25519_is_served_and_ed448_is_refused_by_name() {
         msg.contains("Ed448") && !msg.contains("unknown algorithm"),
         "Ed448 is a known name refused by the plugin: {msg}"
     );
+}
+
+#[wasm_bindgen_test]
+async fn list_keys_returns_plain_key_info_with_plugin_attribution() {
+    let mgr = WscdManagerJs::new().unwrap();
+    let softkey = mgr.generate_key("ES256").await.unwrap();
+    mgr.register_fido2().unwrap();
+
+    let keys = js_sys::Array::from(&mgr.list_keys().await.unwrap());
+    assert_eq!(keys.length(), 1);
+    let mut seen = std::collections::HashMap::new();
+    for key in keys.iter() {
+        assert!(!key.is_instance_of::<js_sys::Map>());
+        seen.insert(get_str(&key, "kid"), get_str(&key, "plugin_id"));
+        assert!(!get_str(&key, "algorithm").is_empty());
+        assert!(js_sys::Reflect::has(&key, &JsValue::from_str("created_at")).unwrap());
+    }
+    assert_eq!(seen.get(&softkey).map(String::as_str), Some("softkey"));
+}
+
+#[wasm_bindgen_test]
+async fn javascript_auth_callbacks_are_awaited_and_rejections_cancel() {
+    let mgr = WscdManagerJs::new().unwrap();
+    let callback = js_sys::eval(
+        "({requestPin: async (plugin) => new Uint8Array([49,50,51,52]), requestWebauthnAssertion: async () => new Uint8Array([5,6,7])})",
+    )
+    .unwrap();
+    mgr.set_auth_callback(callback);
+    assert_eq!(mgr.test_request_pin("softkey").await.unwrap(), b"1234");
+    assert_eq!(
+        mgr.test_request_webauthn_assertion().await.unwrap(),
+        [5, 6, 7]
+    );
+
+    let rejecting = js_sys::eval(
+        "({requestPin: async () => { throw new Error('user declined') }, requestWebauthnAssertion: async () => Promise.reject(new Error('user declined'))})",
+    )
+    .unwrap();
+    mgr.set_auth_callback(rejecting);
+    for result in [
+        mgr.test_request_pin("softkey").await.map(|_| ()),
+        mgr.test_request_webauthn_assertion().await.map(|_| ()),
+    ] {
+        let message = format!("{:?}", JsValue::from(result.unwrap_err()));
+        assert!(message.to_lowercase().contains("cancel"), "{message}");
+    }
+}
+
+#[wasm_bindgen_test]
+async fn lifecycle_api_round_trips_native_shaped_requests_and_states() {
+    let mgr = WscdManagerJs::new().unwrap();
+    let request = js_sys::eval(
+        "({plugin_id:'softkey',context_id:'wasm-context',factor_kind:'Opaque',algorithm:'ES256'})",
+    )
+    .unwrap();
+    let registered = mgr.register_lifecycle(request).await.unwrap();
+    assert_eq!(get_str(&registered, "state"), "Registered");
+
+    let activate = js_sys::eval("({plugin_id:'softkey',context_id:'wasm-context'})").unwrap();
+    let active = mgr.activate_lifecycle(activate.clone()).await.unwrap();
+    assert_eq!(get_str(&active, "state"), "Active");
+
+    let rotate =
+        js_sys::eval("({plugin_id:'softkey',context_id:'wasm-context',algorithm:'ES256'})")
+            .unwrap();
+    let rotated = mgr.rotate_lifecycle(rotate).await.unwrap();
+    assert_eq!(get_str(&rotated, "state"), "Registered");
+    let status = mgr
+        .lifecycle_status("softkey", "wasm-context")
+        .await
+        .unwrap();
+    assert_eq!(get_str(&status, "state"), "Registered");
+    mgr.activate_lifecycle(activate).await.unwrap();
+
+    let destroy = js_sys::eval(
+        "({plugin_id:'softkey',context_id:'wasm-context',mode:'LocalOnly',reason:null})",
+    )
+    .unwrap();
+    let destroyed = mgr.destroy_lifecycle(destroy).await.unwrap();
+    assert_eq!(get_str(&destroyed, "state"), "Destroyed");
 }

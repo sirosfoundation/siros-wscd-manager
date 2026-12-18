@@ -594,17 +594,117 @@ fn get_value_by_text<'a>(map: &'a [(Value, Value)], key: &str) -> Option<&'a Val
         .map(|(_, v)| v)
 }
 
+/// Whether a generated key's attestation object — the CTAP2
+/// `authenticatorMakeCredential`-response-shaped CBOR this module stores
+/// verbatim as [`GeneratedKey::attestation_object`] (integer keys: `1` =
+/// `fmt`, `2` = `authData`, `3` = `attStmt`) — carries a genuine
+/// manufacturer-issued certificate chain, as opposed to a `"none"` format or
+/// bare self-attestation statement with nothing independently checkable in
+/// it.
+///
+/// This checks `attStmt`'s own `x5c` member being present and non-empty,
+/// NOT the `fmt` string alone: WebAuthn §8.2's "packed" attestation
+/// statement format is explicitly allowed to carry EITHER a real `x5c` chain
+/// OR bare self-attestation (an `alg` + `sig` pair over the credential's own
+/// key, no `x5c` at all) — so the format name by itself cannot distinguish
+/// the two, and the member actually present or absent is what does. Any
+/// parse failure (truncated/malformed CBOR, unexpected shape, no `attStmt`)
+/// is treated the same as "no chain" — fail closed, consistent with this
+/// crate's certification-level philosophy (see `CertificationLevel`'s own
+/// doc comment, `crate::types`) of crediting hardware evidence only when it
+/// is actually, structurally present.
+///
+/// `"android-key"` needs one additional check: its `x5c` chain alone cannot
+/// distinguish StrongBox from a TEE. The leaf certificate's KeyMint
+/// KeyDescription extension (OID `1.3.6.1.4.1.11129.2.1.17`) carries the
+/// authoritative `attestationSecurityLevel`; malformed certificates,
+/// missing/duplicate extensions and unknown levels all fail closed.
+pub fn attestation_object_certification_level(
+    attestation_object: &[u8],
+) -> crate::types::CertificationLevel {
+    use crate::types::CertificationLevel;
+
+    let Ok(value) = ciborium::de::from_reader::<Value, _>(attestation_object) else {
+        return CertificationLevel::Unattested;
+    };
+    let Some(map) = value.as_map() else {
+        return CertificationLevel::Unattested;
+    };
+    let Some(att_stmt) = get_value_by_int(map, 3).and_then(|v| v.as_map()) else {
+        return CertificationLevel::Unattested;
+    };
+    let Some(certs) = get_value_by_text(att_stmt, "x5c").and_then(|v| v.as_array()) else {
+        return CertificationLevel::Unattested;
+    };
+    if certs.is_empty()
+        || !certs
+            .iter()
+            .all(|c| c.as_bytes().is_some_and(|b| !b.is_empty()))
+    {
+        return CertificationLevel::Unattested;
+    }
+
+    if get_value_by_int(map, 1).and_then(|v| v.as_text()) == Some("android-key") {
+        let Some(leaf) = certs[0].as_bytes() else {
+            return CertificationLevel::Unattested;
+        };
+        return match android_key_attestation_security_level(leaf) {
+            Some(2) => CertificationLevel::AttestedDedicatedHardware,
+            Some(1) => CertificationLevel::AttestedSharedEnvironment,
+            _ => CertificationLevel::Unattested,
+        };
+    }
+
+    CertificationLevel::AttestedDedicatedHardware
+}
+
+/// Extract `KeyDescription.attestationSecurityLevel`, the second field of
+/// the Android Key Attestation extension. Parsing the X.509 certificate and
+/// every element of KeyDescription (rather than searching for bytes) keeps
+/// malformed or lookalike input from producing an assurance claim.
+fn android_key_attestation_security_level(certificate_der: &[u8]) -> Option<u8> {
+    use x509_cert::der::{asn1::AnyRef, Decode, Reader, Tag, Tagged};
+    use x509_cert::Certificate;
+
+    const KEY_DESCRIPTION_OID: x509_cert::der::oid::ObjectIdentifier =
+        x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.1.17");
+
+    let certificate = Certificate::from_der(certificate_der).ok()?;
+    let tbs_certificate = certificate.tbs_certificate();
+    let all_extensions = tbs_certificate.extensions();
+    let extensions = all_extensions.as_ref()?;
+    let mut matching = extensions
+        .iter()
+        .filter(|extension| extension.extn_id == KEY_DESCRIPTION_OID);
+    let extension = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+
+    let description = AnyRef::from_der(extension.extn_value.as_bytes()).ok()?;
+    description
+        .sequence(|reader| {
+            let _attestation_version = AnyRef::decode(reader)?;
+            let level = AnyRef::decode(reader)?;
+            if level.tag() != Tag::Enumerated || level.value().len() != 1 {
+                return Err(Tag::Enumerated.unexpected_error(None).to_error());
+            }
+            // The remaining KeyMint fields are not interpreted here, but
+            // decode them all so trailing garbage cannot be accepted.
+            while !reader.is_finished() {
+                let _ = AnyRef::decode(reader)?;
+            }
+            Ok(level.value()[0])
+        })
+        .ok()
+}
+
 /// Whether previewSign attestation has been cryptographically verified as
-/// dedicated hardware. Always `false`: structural `x5c` presence is not
-/// verification. The raw object remains available for a relying party, but
-/// local assurance requires signature/challenge/generated-key verification,
-/// an X.509 chain to deployment trust roots, and AAGUID/model policy.
+/// dedicated hardware. Always `false`: structural `x5c`/KeyMint presence is
+/// evidence for a relying party, not local verification. Local assurance
+/// requires signature/challenge/generated-key verification, an X.509 chain
+/// to deployment trust roots, and AAGUID/model policy (H1).
 pub fn attestation_object_has_dedicated_hardware_chain(_attestation_object: &[u8]) -> bool {
-    // Structural x5c presence is NOT attestation verification. Until this
-    // crate verifies the attestation signature and challenge, binds the
-    // generated key, chains X.509 to deployment trust roots, and applies an
-    // AAGUID/model policy, every previewSign key stays Unattested. In
-    // particular, arbitrary bytes such as `fake-leaf-der-cert` prove nothing.
     false
 }
 

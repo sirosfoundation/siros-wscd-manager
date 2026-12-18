@@ -8,10 +8,14 @@
 
 #![cfg(feature = "wasm")]
 
+use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
+use send_wrapper::SendWrapper;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::sync::Arc;
 use wasm_bindgen::prelude::*;
+use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::JsFuture;
 
 use crate::callbacks::{AuthCallback, NoopProgress};
 use crate::config::WscdConfig;
@@ -19,7 +23,10 @@ use crate::error::Result as WscdResult;
 use crate::manager::WscdManager;
 use crate::plugins::fido2_sign::Fido2SignPlugin;
 use crate::plugins::softkey::SoftkeyPlugin;
-use crate::types::{Algorithm, KeyId, Secret};
+use crate::types::{
+    ActivateLifecycleRequest, Algorithm, DestroyLifecycleRequest, KeyId, RegisterLifecycleRequest,
+    RotateLifecycleRequest, Secret,
+};
 use crate::wasm_fido2::WasmFido2Transport;
 
 /// Serialize a value to a plain JS object (not an ES2015 `Map`) — the shape
@@ -61,6 +68,100 @@ impl AuthCallback for WasmNoopAuth {
     }
 }
 
+/// A JavaScript object implementing `requestPin` and
+/// `requestWebauthnAssertion`. Each method returns a Promise; rejection is
+/// user cancellation and never unwinds into Rust.
+#[derive(Clone)]
+struct WasmJsAuth {
+    callback: SendWrapper<JsValue>,
+}
+
+impl WasmJsAuth {
+    fn callback_error(message: impl Into<String>) -> crate::error::WscdError {
+        crate::error::WscdError::Callback(message.into())
+    }
+
+    fn bytes(value: JsValue, method: &str) -> WscdResult<Vec<u8>> {
+        if value.is_instance_of::<Uint8Array>() {
+            Ok(Uint8Array::new(&value).to_vec())
+        } else {
+            Err(Self::callback_error(format!(
+                "{method} must resolve to a Uint8Array"
+            )))
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AuthCallback for WasmJsAuth {
+    async fn request_pin(&self, plugin_id: &str) -> WscdResult<Secret> {
+        let callback = self.callback.clone();
+        let plugin_id = plugin_id.to_string();
+        SendWrapper::new(async move {
+            let method = Reflect::get(callback.as_ref(), &JsValue::from_str("requestPin"))
+                .map_err(|_| WasmJsAuth::callback_error("auth callback has no requestPin"))?
+                .dyn_into::<Function>()
+                .map_err(|_| WasmJsAuth::callback_error("requestPin is not a function"))?;
+            let returned = method
+                .call1(callback.as_ref(), &JsValue::from_str(&plugin_id))
+                .map_err(|_| crate::error::WscdError::AuthCancelled)?;
+            let value = JsFuture::from(Promise::from(returned))
+                .await
+                .map_err(|_| crate::error::WscdError::AuthCancelled)?;
+            if let Some(pin) = value.as_string() {
+                return Ok(Secret(pin.into_bytes()));
+            }
+            WasmJsAuth::bytes(value, "requestPin").map(Secret)
+        })
+        .await
+    }
+
+    async fn request_webauthn_assertion(
+        &self,
+        plugin_id: &str,
+        challenge: &[u8],
+        rp_id: &str,
+        allowed_credentials: &[Vec<u8>],
+    ) -> WscdResult<Vec<u8>> {
+        let callback = self.callback.clone();
+        let plugin_id = plugin_id.to_string();
+        let challenge = challenge.to_vec();
+        let rp_id = rp_id.to_string();
+        let allowed_credentials = allowed_credentials.to_vec();
+        SendWrapper::new(async move {
+            let method = Reflect::get(
+                callback.as_ref(),
+                &JsValue::from_str("requestWebauthnAssertion"),
+            )
+            .map_err(|_| {
+                WasmJsAuth::callback_error("auth callback has no requestWebauthnAssertion")
+            })?
+            .dyn_into::<Function>()
+            .map_err(|_| {
+                WasmJsAuth::callback_error("requestWebauthnAssertion is not a function")
+            })?;
+            let allowed = Array::new();
+            for credential in allowed_credentials {
+                allowed.push(&Uint8Array::from(credential.as_slice()));
+            }
+            let returned = method
+                .call4(
+                    callback.as_ref(),
+                    &JsValue::from_str(&plugin_id),
+                    &Uint8Array::from(challenge.as_slice()),
+                    &JsValue::from_str(&rp_id),
+                    &allowed,
+                )
+                .map_err(|_| crate::error::WscdError::AuthCancelled)?;
+            let value = JsFuture::from(Promise::from(returned))
+                .await
+                .map_err(|_| crate::error::WscdError::AuthCancelled)?;
+            WasmJsAuth::bytes(value, "requestWebauthnAssertion")
+        })
+        .await
+    }
+}
+
 /// JavaScript-facing WSCD Manager.
 ///
 /// Uses `RefCell` for interior mutability (WASM is single-threaded).
@@ -68,6 +169,7 @@ impl AuthCallback for WasmNoopAuth {
 #[wasm_bindgen]
 pub struct WscdManagerJs {
     manager: RefCell<WscdManager>,
+    auth_callback: RefCell<Option<JsValue>>,
 }
 
 #[wasm_bindgen]
@@ -82,7 +184,26 @@ impl WscdManagerJs {
         manager.register_plugin(Arc::new(softkey));
         Ok(WscdManagerJs {
             manager: RefCell::new(manager),
+            auth_callback: RefCell::new(None),
         })
+    }
+
+    /// Install the JavaScript authentication callback. Passing `null` or
+    /// `undefined` restores the default callback, which cancels every
+    /// authentication request.
+    #[wasm_bindgen(js_name = "setAuthCallback")]
+    pub fn set_auth_callback(&self, callback: JsValue) {
+        *self.auth_callback.borrow_mut() =
+            (!callback.is_null() && !callback.is_undefined()).then_some(callback);
+    }
+
+    fn auth(&self) -> Box<dyn AuthCallback> {
+        match self.auth_callback.borrow().clone() {
+            Some(callback) => Box::new(WasmJsAuth {
+                callback: SendWrapper::new(callback),
+            }),
+            None => Box::new(WasmNoopAuth),
+        }
     }
 
     /// Generate a new key pair for `algorithm` (a JOSE name: `"ES256"`,
@@ -93,12 +214,12 @@ impl WscdManagerJs {
     #[wasm_bindgen(js_name = "generateKey")]
     pub async fn generate_key(&self, algorithm: &str) -> Result<String, JsError> {
         let algorithm = parse_algorithm(algorithm)?;
-        let auth = WasmNoopAuth;
+        let auth = self.auth();
         let progress = NoopProgress;
         let result = self
             .manager
             .borrow_mut()
-            .generate_key(algorithm, &auth, &progress)
+            .generate_key(algorithm, auth.as_ref(), &progress)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(result.kid.0)
@@ -122,12 +243,12 @@ impl WscdManagerJs {
         algorithm: &str,
     ) -> Result<String, JsError> {
         let algorithm = parse_algorithm(algorithm)?;
-        let auth = WasmNoopAuth;
+        let auth = self.auth();
         let progress = NoopProgress;
         let result = self
             .manager
             .borrow_mut()
-            .generate_key_with_plugin(plugin_id, algorithm, &auth, &progress)
+            .generate_key_with_plugin(plugin_id, algorithm, auth.as_ref(), &progress)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(result.kid.0)
@@ -147,14 +268,14 @@ impl WscdManagerJs {
     /// made for. Returns raw signature bytes (`r || s` for ECDSA).
     #[wasm_bindgen(js_name = "sign")]
     pub async fn sign(&self, key_id: &str, data: &[u8]) -> Result<Vec<u8>, JsError> {
-        let auth = WasmNoopAuth;
+        let auth = self.auth();
         let progress = NoopProgress;
         let kid = KeyId(key_id.to_string());
         let algorithm = self.key_algorithm(&kid).await?;
         let sig = self
             .manager
             .borrow()
-            .sign(&kid, data, algorithm, &auth, &progress)
+            .sign(&kid, data, algorithm, auth.as_ref(), &progress)
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
         Ok(sig.0)
@@ -180,7 +301,9 @@ impl WscdManagerJs {
             .ok_or_else(|| JsError::new(&format!("key not found: {kid}")))
     }
 
-    /// List all key IDs.
+    /// List key metadata (`kid`, `algorithm`, `plugin_id`, `created_at`) as
+    /// plain JavaScript objects. Plugin attribution is required by the web
+    /// wallet's persisted key metadata (#66 W-3).
     #[wasm_bindgen(js_name = "listKeys")]
     pub async fn list_keys(&self) -> Result<JsValue, JsError> {
         let keys = self
@@ -189,8 +312,7 @@ impl WscdManagerJs {
             .list_keys()
             .await
             .map_err(|e| JsError::new(&e.to_string()))?;
-        let ids: Vec<String> = keys.into_iter().map(|k| k.kid.0).collect();
-        serde_wasm_bindgen::to_value(&ids).map_err(|e| JsError::new(&e.to_string()))
+        to_plain_js_object(&keys)
     }
 
     /// Delete a key by ID.
@@ -273,6 +395,79 @@ impl WscdManagerJs {
         Ok(())
     }
 
+    // ─── Lifecycle (the same request/outcome shapes as native FFI) ───
+
+    #[wasm_bindgen(js_name = "registerLifecycle")]
+    pub async fn register_lifecycle(&self, request: JsValue) -> Result<JsValue, JsError> {
+        let request: RegisterLifecycleRequest =
+            serde_wasm_bindgen::from_value(request).map_err(|e| JsError::new(&e.to_string()))?;
+        let auth = self.auth();
+        let outcome = self
+            .manager
+            .borrow()
+            .register_lifecycle(&request, auth.as_ref(), &NoopProgress)
+            .await
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        to_plain_js_object(&outcome)
+    }
+
+    #[wasm_bindgen(js_name = "activateLifecycle")]
+    pub async fn activate_lifecycle(&self, request: JsValue) -> Result<JsValue, JsError> {
+        let request: ActivateLifecycleRequest =
+            serde_wasm_bindgen::from_value(request).map_err(|e| JsError::new(&e.to_string()))?;
+        let auth = self.auth();
+        let outcome = self
+            .manager
+            .borrow()
+            .activate_lifecycle(&request, auth.as_ref(), &NoopProgress)
+            .await
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        to_plain_js_object(&outcome)
+    }
+
+    #[wasm_bindgen(js_name = "rotateLifecycle")]
+    pub async fn rotate_lifecycle(&self, request: JsValue) -> Result<JsValue, JsError> {
+        let request: RotateLifecycleRequest =
+            serde_wasm_bindgen::from_value(request).map_err(|e| JsError::new(&e.to_string()))?;
+        let auth = self.auth();
+        let outcome = self
+            .manager
+            .borrow()
+            .rotate_lifecycle(&request, auth.as_ref(), &NoopProgress)
+            .await
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        to_plain_js_object(&outcome)
+    }
+
+    #[wasm_bindgen(js_name = "destroyLifecycle")]
+    pub async fn destroy_lifecycle(&self, request: JsValue) -> Result<JsValue, JsError> {
+        let request: DestroyLifecycleRequest =
+            serde_wasm_bindgen::from_value(request).map_err(|e| JsError::new(&e.to_string()))?;
+        let auth = self.auth();
+        let outcome = self
+            .manager
+            .borrow_mut()
+            .destroy_lifecycle(&request, auth.as_ref(), &NoopProgress)
+            .await
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        to_plain_js_object(&outcome)
+    }
+
+    #[wasm_bindgen(js_name = "lifecycleStatus")]
+    pub async fn lifecycle_status(
+        &self,
+        plugin_id: &str,
+        context_id: &str,
+    ) -> Result<JsValue, JsError> {
+        let status = self
+            .manager
+            .borrow()
+            .lifecycle_status(plugin_id, context_id)
+            .await
+            .map_err(|e| JsError::new(&e.to_string()))?;
+        to_plain_js_object(&status)
+    }
+
     // ─── FIDO2 previewSign plugin (hardware authenticators over WebAuthn) ───
 
     /// Register the FIDO2 previewSign plugin over the browser's WebAuthn API
@@ -328,6 +523,30 @@ impl WscdManagerJs {
             .ok_or_else(|| JsError::new("fido2 plugin is not a Fido2SignPlugin"))?;
         fido2
             .export_state(state_key)
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    // Debug-only browser-test hooks: no plugin in the current non-R2PS WASM
+    // build asks for a PIN, so these are the only way to exercise the actual
+    // JS AuthCallback bridge in tests/. They disappear from release builds.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[wasm_bindgen(js_name = "__testRequestPin")]
+    pub async fn test_request_pin(&self, plugin_id: &str) -> Result<Vec<u8>, JsError> {
+        self.auth()
+            .request_pin(plugin_id)
+            .await
+            .map(|pin| pin.0.clone())
+            .map_err(|e| JsError::new(&e.to_string()))
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    #[wasm_bindgen(js_name = "__testRequestWebauthnAssertion")]
+    pub async fn test_request_webauthn_assertion(&self) -> Result<Vec<u8>, JsError> {
+        self.auth()
+            .request_webauthn_assertion("test", b"challenge", "example.org", &[vec![1, 2]])
+            .await
             .map_err(|e| JsError::new(&e.to_string()))
     }
 }

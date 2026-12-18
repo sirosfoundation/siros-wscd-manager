@@ -691,23 +691,22 @@ impl WscdPlugin for SoftkeyPlugin {
     ) -> Result<RotationOutcome> {
         let generated = self.generate_key(request.algorithm, auth, progress).await?;
         let now = Self::now_unix();
-        let state = {
+        {
             let mut lifecycle = self.lock_lifecycle();
-            crate::plugins::rotate_lifecycle_push_key(
+            let ctx = crate::plugins::rotate_lifecycle_push_key(
                 &mut lifecycle,
                 &request.context_id,
                 generated.kid,
                 now,
-            )?
-            .state
-        };
-        // Unlike r2ps/fido2_sign, rotation here does not reset `state`: a
-        // context that was Active stays Active straight through a key
-        // rotation - see `rotate_lifecycle_push_key`'s doc comment.
+            )?;
+            // Rotation installs a new key, so the context must be explicitly
+            // activated again before it is used. Match the other plugins.
+            ctx.state = LifecycleState::Registered;
+        }
         self.write_through()?;
         Ok(RotationOutcome {
             context_id: request.context_id.clone(),
-            state,
+            state: LifecycleState::Registered,
         })
     }
 
