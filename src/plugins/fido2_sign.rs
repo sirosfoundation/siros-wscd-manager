@@ -556,6 +556,14 @@ impl Fido2SignPlugin {
         )
         .await?;
 
+        // A user-verifying transport (the browser WebAuthn API) must prove
+        // UV for THIS assertion before any signature leaves the plugin. The
+        // browser requests UV=required as well, but authenticatorData is the
+        // authoritative response: UV=0 fails closed (#105).
+        if self.transport.performs_user_verification() && !result.user_verified {
+            return Err(WscdError::AuthRequired);
+        }
+
         progress.on_progress(OperationProgress::Complete).await;
 
         // ECDSA comes back DER-encoded; Schnorr-over-G1 is already two raw
