@@ -1033,6 +1033,24 @@ pub trait FfiSecureEnclaveCallback: Send + Sync {
     fn generate_key(&self, key_tag: String) -> Result<FfiSecureEnclavePublicKey, FfiWscdError>;
     fn sign(&self, key_tag: String, data: Vec<u8>) -> Result<Vec<u8>, FfiWscdError>;
     fn delete_key(&self, key_tag: String) -> Result<(), FfiWscdError>;
+
+    /// Generate an App Attest assertion over `client_data_hash` with the
+    /// installation's existing `DCAppAttestService` key. Return `Unsupported`
+    /// when no such key is provisioned or App Attest is unavailable.
+    fn assert_key(
+        &self,
+        key_tag: String,
+        client_data_hash: Vec<u8>,
+    ) -> Result<FfiAppAttestAssertion, FfiWscdError>;
+}
+
+#[cfg(feature = "plugin-apple-se")]
+#[derive(uniffi::Record, Clone)]
+pub struct FfiAppAttestAssertion {
+    /// Identifier of the App Attest key recorded during WIA attestation.
+    pub key_id: Vec<u8>,
+    /// Raw `DCAppAttestService.generateAssertion` output.
+    pub assertion: Vec<u8>,
 }
 
 #[cfg(feature = "plugin-apple-se")]
@@ -1304,6 +1322,10 @@ fn secure_enclave_callback_error(e: FfiWscdError) -> InternalError {
         // rather than a stuck failure - see that method's doc comment for
         // the crash-window this closes.
         FfiWscdError::KeyNotFound { msg } => InternalError::KeyNotFound { kid: msg },
+        FfiWscdError::Unsupported { msg } => InternalError::Unsupported {
+            plugin: "apple-se".to_string(),
+            op: msg,
+        },
         other => InternalError::Callback(other.to_string()),
     }
 }
@@ -1330,6 +1352,20 @@ impl cb::SecureEnclaveCallback for SecureEnclaveCallbackBridge {
     async fn delete_key(&self, key_tag: &str) -> crate::error::Result<()> {
         self.inner
             .delete_key(key_tag.to_string())
+            .map_err(secure_enclave_callback_error)
+    }
+
+    async fn assert_key(
+        &self,
+        key_tag: &str,
+        client_data_hash: &[u8],
+    ) -> crate::error::Result<cb::AppAttestAssertion> {
+        self.inner
+            .assert_key(key_tag.to_string(), client_data_hash.to_vec())
+            .map(|assertion| cb::AppAttestAssertion {
+                key_id: assertion.key_id,
+                assertion: assertion.assertion,
+            })
             .map_err(secure_enclave_callback_error)
     }
 }
@@ -2094,9 +2130,9 @@ impl FfiWscdManager {
     ///
     /// The caller supplies a [`FfiSecureEnclaveCallback`] implementation
     /// backed by CryptoKit's `SecureEnclave.P256.Signing.PrivateKey` + a
-    /// Keychain tag. **Staged release:** keys this plugin generates carry
-    /// no per-key attestation chain - see
-    /// [`crate::callbacks::SecureEnclaveCallback`]'s doc comment.
+    /// Keychain tag. Keys carry no per-key attestation chain; a provisioned
+    /// App Attest key can instead supply assertion evidence through
+    /// [`FfiSecureEnclaveCallback::assert_key`] (#140).
     pub fn register_apple_secure_enclave_plugin(
         &self,
         callback: Box<dyn FfiSecureEnclaveCallback>,
@@ -2959,6 +2995,16 @@ mod apple_se_ffi_tests {
                 return Err(FfiWscdError::KeyNotFound { msg: key_tag });
             }
             Ok(())
+        }
+
+        fn assert_key(
+            &self,
+            _key_tag: String,
+            _client_data_hash: Vec<u8>,
+        ) -> Result<FfiAppAttestAssertion, FfiWscdError> {
+            Err(FfiWscdError::Unsupported {
+                msg: "fake host has no provisioned App Attest key".into(),
+            })
         }
     }
 

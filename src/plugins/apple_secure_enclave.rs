@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use base64ct::{Base64UrlUnpadded, Encoding};
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -8,8 +9,9 @@ use crate::callbacks::{AuthCallback, ProgressCallback, SecureEnclaveCallback};
 use crate::error::{Result, WscdError};
 use crate::traits::WscdPlugin;
 use crate::types::{
-    Algorithm, AttestationChain, AuthMethod, CertificationLevel, GeneratedKey, KeyForm, KeyId,
-    KeyInfo, KeyStorageType, MigrationResult, OperationProgress, SecurityProperties, Signature,
+    Algorithm, AttestationChain, AttestationFormat, AuthMethod, CertificationLevel, GeneratedKey,
+    KeyForm, KeyId, KeyInfo, KeyStorageType, MigrationResult, OperationProgress,
+    SecurityProperties, Signature,
 };
 
 /// Apple Secure Enclave WSCD plugin.
@@ -26,14 +28,12 @@ use crate::types::{
 /// # No per-key attestation - permanent, by design
 ///
 /// This plugin reports `security_properties().certification` as
-/// [`CertificationLevel::Unattested`] and [`WscdPlugin::attestation_chain`] always
-/// returns `Ok(None)` - permanently, not as a placeholder pending a future
-/// release; see [`SecureEnclaveCallback`]'s doc comment for the hardware
-/// verification behind that decision
-/// ([issue #134](https://github.com/sirosfoundation/siros-wscd-manager/issues/134))
-/// and for the real (if lower-tier) App-Attest-assertion-based follow-up
-/// this could still gain
-/// ([issue #140](https://github.com/sirosfoundation/siros-wscd-manager/issues/140)).
+/// [`CertificationLevel::Unattested`]. With no provisioned App Attest key,
+/// [`WscdPlugin::attestation_chain`] returns `Ok(None)`; with one, it returns
+/// lower-tier assertion evidence over the key thumbprint (#140), never a
+/// fabricated X.509 per-key attestation chain. See [`SecureEnclaveCallback`]'s
+/// doc comment for the hardware verification behind that distinction
+/// ([issue #134](https://github.com/sirosfoundation/siros-wscd-manager/issues/134)).
 /// `security_properties().key_storage` is still honestly
 /// [`KeyStorageType::Hardware`]: the OS API itself refuses to hand back
 /// anything but a Secure-Enclave-resident key, which is a real (if
@@ -281,12 +281,60 @@ impl WscdPlugin for AppleSecureEnclavePlugin {
             .collect())
     }
 
-    /// Always `Ok(None)` - permanently, not staged. See this plugin's and
-    /// [`SecureEnclaveCallback`]'s doc comments for why no real per-key
-    /// X.509-style attestation chain exists to produce, and for the
-    /// narrower App-Attest-assertion-based follow-up tracked separately.
-    async fn attestation_chain(&self, _kid: &KeyId) -> Result<Option<AttestationChain>> {
-        Ok(None)
+    /// Return a lower-tier App Attest **assertion** over this key's RFC 7638
+    /// thumbprint, when the host has a provisioned App Attest key. This is
+    /// deliberately not described as per-key attestation: it binds the App
+    /// Attest installation to the key identifier but does not prove where the
+    /// Secure Enclave key resides. The verifier gets the assertion, App
+    /// Attest key identifier, challenge, domain and exact clientDataHash.
+    async fn attestation_chain(&self, kid: &KeyId) -> Result<Option<AttestationChain>> {
+        const DOMAIN: &[u8] = b"siros-wscd-apple-se-v1";
+
+        let key_tag = {
+            let state = self.lock_state();
+            state
+                .keys
+                .get(kid.as_str())
+                .map(|key| key.key_tag.clone())
+                .ok_or_else(|| WscdError::KeyNotFound {
+                    kid: kid.to_string(),
+                })?
+        };
+        let mut challenge = [0u8; 32];
+        rand::fill(&mut challenge);
+        let mut hash = sha2::Sha256::new();
+        hash.update(DOMAIN);
+        hash.update(challenge);
+        hash.update(kid.as_str().as_bytes());
+        let client_data_hash = hash.finalize().to_vec();
+
+        let assertion = match self.callback.assert_key(&key_tag, &client_data_hash).await {
+            Ok(assertion) => assertion,
+            Err(WscdError::Unsupported { .. }) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if assertion.key_id.is_empty() || assertion.assertion.is_empty() {
+            return Err(WscdError::Crypto(
+                "App Attest callback returned an empty key id or assertion".into(),
+            ));
+        }
+
+        let evidence = serde_json::json!({
+            "type": "apple_app_attest_assertion",
+            "version": 1,
+            "domain": Base64UrlUnpadded::encode_string(DOMAIN),
+            "app_attest_key_id": Base64UrlUnpadded::encode_string(&assertion.key_id),
+            "assertion": Base64UrlUnpadded::encode_string(&assertion.assertion),
+            "challenge": Base64UrlUnpadded::encode_string(&challenge),
+            "key_jwk_thumbprint": kid.as_str(),
+        });
+        Ok(Some(AttestationChain {
+            format: AttestationFormat::Opaque,
+            certificates: Vec::new(),
+            client_data_hash,
+            opaque_attestation: serde_json::to_vec(&evidence)
+                .map_err(|error| WscdError::Serialization(error.to_string()))?,
+        }))
     }
 
     async fn delete_key(&self, kid: &KeyId) -> Result<()> {
