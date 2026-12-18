@@ -126,16 +126,30 @@ jobs:
           EOF
           AAR=$(ls target/siros_wscd_manager-*.aar)
           POM=$(ls target/siros-wscd-manager-*.pom)
-          # Non-fatal: a re-run 409s when the artifact already exists
-          # (GH Packages is overwrite-hostile); the release assets below
-          # still carry the artifact (2026-11-15).
+          # GH Packages is overwrite-hostile, so an exact re-run may conflict.
+          # Verify the bytes it already holds instead of hiding a stale build
+          # behind a warning (#163). Any other deploy failure remains fatal.
+          set +e
           mvn -B deploy:deploy-file \
             --settings /tmp/settings.xml \
             -DrepositoryId=github \
             -Durl="https://maven.pkg.github.com/${GITHUB_REPOSITORY}" \
             -DpomFile="$POM" \
             -Dfile="$AAR" \
-            -Dpackaging=aar || echo "::warning::GH Packages publish skipped (already published or failed)"
+            -Dpackaging=aar 2>&1 | tee /tmp/github-packages-deploy.log
+          DEPLOY_STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$DEPLOY_STATUS" -ne 0 ]; then
+            if ! grep -Eqi '409|already.published|conflict' /tmp/github-packages-deploy.log; then
+              echo "::error::GH Packages deploy failed for a reason other than an existing version"
+              exit "$DEPLOY_STATUS"
+            fi
+            python3 .github/scripts/verify_github_package.py \
+              --repository "$GITHUB_REPOSITORY" \
+              --version "$PKG_VERSION" \
+              --actor "$GITHUB_ACTOR" \
+              "$AAR" "$POM"
+          fi
       # Maven Central too, so a consumer of the SIROS SDK needs no GitHub
       # Packages token for this crate. The action (POM completion, sources
       # and javadoc jars, signing, Central Portal upload) lives in
