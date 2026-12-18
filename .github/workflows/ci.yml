@@ -103,3 +103,8 @@ jobs:
       # ("time not implemented on this platform"). wasm-pack test actually
       # loads and runs the module in headless Chrome.
       - run: wasm-pack test --headless --chrome --no-default-features --features wasm
+      - run: wasm-pack build --target web --no-default-features --features wasm
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: make wasm-typescript

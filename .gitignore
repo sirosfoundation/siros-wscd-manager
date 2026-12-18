@@ -5,6 +5,10 @@
 # Generated UniFFI bindings (produced by `make bindings`, uploaded as CI artifact)
 /bindings/
 
+# Local test/build tooling
+node_modules/
+__pycache__/
+
 # IDE
 .idea/
 .vscode/

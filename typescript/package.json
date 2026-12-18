@@ -1,0 +1,11 @@
+{
+  "name": "siros-wscd-manager-typescript-build",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json && sed -i 's#../pkg/#./#g' ../pkg/wscd-manager.js ../pkg/wscd-manager.d.ts"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

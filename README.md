@@ -65,7 +65,7 @@ Key lifecycle concepts:
 
 - `r2ps`: lifecycle implemented (register = OPAQUE/WebAuthn, activate = OPAQUE/WebAuthn auth, rotate = re-registration, destroy = local + optional remote revoke by `DestroyMode`)
 - `fido2` (`preview_sign`): lifecycle implemented for `RawSign` (register/rotate provision bound keys, activate marks context active, destroy performs local key-binding teardown)
-- `softkey`: lifecycle not implemented (returns `Unsupported`)
+- `softkey`: lifecycle implemented (register/rotate provision keys, rotation returns to `Registered`, activate marks active, destroy performs local teardown)
 
 ## Usage
 
@@ -97,12 +97,38 @@ const swKid = await mgr.generateKey("ES384");    // softkey (the default): "ES25
 const hwKid = await mgr.generateKeyWithPlugin("fido2", "ES256"); // WebAuthn create(), needs a user gesture
 await mgr.keyAlgorithm(swKid);                   // "ES384"
 await mgr.sign(hwKid, data);                     // routed to the plugin that made the key, with its algorithm
+await mgr.listKeys();                            // KeyInfo[]: kid, algorithm, plugin_id, created_at
 mgr.securityProperties(hwKid).key_storage;       // "hardware"
+
+// Optional JS auth bridge (Promise-based; rejection means AuthCancelled):
+mgr.setAuthCallback({
+  requestPin: async (pluginId) => new Uint8Array([/* user-entered PIN */]),
+  requestWebauthnAssertion: async (pluginId, challenge, rpId, allowed) => assertionBytes,
+});
+
+// Native-shaped lifecycle requests/outcomes are also exposed:
+await mgr.registerLifecycle({plugin_id: "softkey", context_id: "ctx", factor_kind: "Opaque", algorithm: "ES256"});
+await mgr.activateLifecycle({plugin_id: "softkey", context_id: "ctx"});
+await mgr.lifecycleStatus("softkey", "ctx");
 
 // Persist both, inside the PRF-sealed private-data container:
 const softkeyContainer = mgr.exportContainer();
 const fido2State = mgr.exportFido2State();        // credential handles + public keys, no private material
 ```
+
+The npm package also exports a hand-written `WscdManager` TypeScript wrapper.
+`WscdManager.create(container?, module?)` performs wasm-bindgen `init()`
+internally and provides typed `GeneratedKey`, `KeyInfo`, `SecurityProperties`,
+`AuthCallback` and lifecycle types; the raw bindings remain available under
+`@sirosfoundation/wscd-manager-wasm/raw`.
+
+The native-only surface consists of platform registration (Android Keystore,
+Apple Secure Enclave, R2PS), raw CTAP2 transports, migration and authenticator
+management. The browser surface deliberately adds WebAuthn FIDO2 persistence.
+ARKG is **not** a standalone public API on either surface: it is internal to
+previewSign and needs a separate protocol contract before any export. See
+[`docs/wallet-frontend-migration.md`](docs/wallet-frontend-migration.md) for
+the migration status and task disposition (#66, including W-7).
 
 ## Building
 

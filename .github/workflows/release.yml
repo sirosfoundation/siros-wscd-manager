@@ -221,11 +221,13 @@ jobs:
         run: cargo install wasm-pack
       - name: Build WASM package
         run: wasm-pack build --target web --no-default-features --features wasm
+      - name: Build typed WscdManager wrapper
+        run: make wasm-typescript
       - name: Set package version and metadata from tag
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           cd pkg
-          jq --arg v "$VERSION" '.version = $v | .name = "@sirosfoundation/wscd-manager-wasm" | .publishConfig = {"access": "public"}' package.json > tmp.json && mv tmp.json package.json
+          jq --arg v "$VERSION" '.version = $v | .name = "@sirosfoundation/wscd-manager-wasm" | .publishConfig = {"access": "public"} | .main = "wscd-manager.js" | .types = "wscd-manager.d.ts" | .files += ["wscd-manager.js", "wscd-manager.d.ts"] | .exports = {".": {"types": "./wscd-manager.d.ts", "import": "./wscd-manager.js"}, "./raw": {"types": "./siros_wscd_manager.d.ts", "import": "./siros_wscd_manager.js"}}' package.json > tmp.json && mv tmp.json package.json
       - name: Publish to npm
         # Non-fatal: a re-run fails on the already-published version
         # (npm is overwrite-hostile); 0.14.2 is already live from the

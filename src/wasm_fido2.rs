@@ -37,8 +37,8 @@ use send_wrapper::SendWrapper;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     AuthenticationExtensionsClientInputs, AuthenticatorAssertionResponse,
-    CredentialCreationOptions, CredentialRequestOptions, PublicKeyCredential,
-    PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor,
+    AuthenticatorSelectionCriteria, CredentialCreationOptions, CredentialRequestOptions,
+    PublicKeyCredential, PublicKeyCredentialCreationOptions, PublicKeyCredentialDescriptor,
     PublicKeyCredentialParameters, PublicKeyCredentialRequestOptions, PublicKeyCredentialRpEntity,
     PublicKeyCredentialType, PublicKeyCredentialUserEntity, UserVerificationRequirement,
 };
@@ -323,7 +323,9 @@ impl WasmFido2Transport {
                 &user,
             );
 
-            opts.set_user_verification(UserVerificationRequirement::Required);
+            let authenticator_selection = AuthenticatorSelectionCriteria::new();
+            authenticator_selection.set_user_verification(UserVerificationRequirement::Required);
+            opts.set_authenticator_selection(&authenticator_selection);
 
             let extensions = AuthenticationExtensionsClientInputs::new();
             set_generate_key_extension(&extensions, &generate_key.algorithms)?;

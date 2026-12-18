@@ -78,7 +78,7 @@ web-sys = { version = "0.3", features = [
     "AuthenticatorAssertionResponse", "AuthenticationExtensionsClientInputs",
     "AuthenticationExtensionsClientOutputs",
     "CredentialCreationOptions", "CredentialRequestOptions",
-    "AuthenticatorSelectionCriteria",
+    "AuthenticatorSelectionCriteria", "UserVerificationRequirement",
 ], optional = true }
 serde-wasm-bindgen = { version = "0.6", optional = true }
 # JsFuture isn't Send (JS values can't cross real threads), but
