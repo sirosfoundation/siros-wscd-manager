@@ -14,7 +14,7 @@ use crate::preview_sign_protocol::{self, GenerateKeyInput, SignInput, ARKG_P256_
 use crate::traits::WscdPlugin;
 use crate::types::{
     ActivateLifecycleRequest, ActivationOutcome, Algorithm, AttestationChain, AttestationFormat,
-    AuthMethod, DestroyLifecycleRequest, DestructionOutcome, FactorKind,
+    AuthMethod, CertificationLevel, DestroyLifecycleRequest, DestructionOutcome, FactorKind,
     GeneratedKey as WscdGeneratedKey, KeyForm, KeyId, KeyInfo, KeyStorageType, LifecycleState,
     OperationProgress, RegisterLifecycleRequest, RegistrationOutcome, RotateLifecycleRequest,
     RotationOutcome, SecurityProperties, Signature,
@@ -78,6 +78,15 @@ struct StoredFidoKey {
     /// `signByCredential` request. Distinct from the signing key's own
     /// `key_handle`.
     credential_id: Vec<u8>,
+    /// Outer WebAuthn credential key and algorithm used to authenticate every
+    /// assertion before trusting UV/UVM. Legacy records without these fields
+    /// restore as metadata but cannot sign (fail closed).
+    #[serde(default)]
+    credential_public_key_cose: Option<Vec<u8>>,
+    #[serde(default)]
+    credential_algorithm: Option<i64>,
+    #[serde(default)]
+    credential_rp_id: Option<String>,
     /// previewSign-generated signing key handle.
     key_handle: Vec<u8>,
     /// The algorithm this key signs with, recorded when the key is made.
@@ -141,6 +150,12 @@ struct StoredFidoKey {
 struct StoredFidoKeyRecord {
     kid: String,
     credential_id: Vec<u8>,
+    #[serde(default)]
+    credential_public_key_cose: Option<Vec<u8>>,
+    #[serde(default)]
+    credential_algorithm: Option<i64>,
+    #[serde(default)]
+    credential_rp_id: Option<String>,
     key_handle: Vec<u8>,
     #[serde(default)]
     key_algorithm: Option<Algorithm>,
@@ -148,8 +163,8 @@ struct StoredFidoKeyRecord {
     pub_y: Vec<u8>,
     algorithm: i64,
     attestation_object: Vec<u8>,
-    #[serde(default)]
-    has_dedicated_hardware_chain: bool,
+    #[serde(default, rename = "has_dedicated_hardware_chain")]
+    _has_dedicated_hardware_chain: bool,
     client_data_hash: Vec<u8>,
     #[serde(default)]
     arkg_kh_and_ctx: Option<(Vec<u8>, Vec<u8>)>,
@@ -197,25 +212,66 @@ impl TryFrom<StoredFidoKeyRecord> for StoredFidoKey {
                 )
             })?,
         };
-        Ok(Self {
+        let _ = r._has_dedicated_hardware_chain;
+        let stored = Self {
             kid: r.kid,
             credential_id: r.credential_id,
+            credential_public_key_cose: r.credential_public_key_cose,
+            credential_algorithm: r.credential_algorithm,
+            credential_rp_id: r.credential_rp_id,
             key_handle: r.key_handle,
             key_algorithm,
             pub_x: r.pub_x,
             pub_y: r.pub_y,
             algorithm: r.algorithm,
             attestation_object: r.attestation_object,
-            has_dedicated_hardware_chain: r.has_dedicated_hardware_chain,
+            // Trusted assurance is recomputed, never imported.
+            has_dedicated_hardware_chain: false,
             client_data_hash: r.client_data_hash,
             arkg_kh_and_ctx: r.arkg_kh_and_ctx,
             created_at: r.created_at,
-        })
+        };
+        if key_algorithm == Algorithm::ES256 {
+            validate_p256_point(&stored.pub_x, &stored.pub_y)
+                .map_err(|e| format!("stored key '{}': {e}", stored.kid))?;
+        } else {
+            return Err(format!(
+                "stored BLS key '{}' cannot be restored without a curve-point validator",
+                stored.kid
+            ));
+        }
+        if !stored.kid.starts_with("fido-") {
+            let thumbprint =
+                crate::plugins::jwk_thumbprint(&Fido2SignPlugin::build_public_key_jwk(&stored))
+                    .map_err(|e| e.to_string())?;
+            if stored.kid != thumbprint {
+                return Err(format!(
+                    "stored key '{}' does not match its public-key thumbprint",
+                    stored.kid
+                ));
+            }
+        }
+        Ok(stored)
     }
 }
 
 /// Width of one P-256 affine coordinate, in octets.
 const P256_COORDINATE_LEN: usize = 32;
+
+fn validate_p256_point(x: &[u8], y: &[u8]) -> Result<()> {
+    if x.len() != P256_COORDINATE_LEN || y.len() != P256_COORDINATE_LEN {
+        return Err(WscdError::Crypto(
+            "P-256 coordinates must be 32 octets".into(),
+        ));
+    }
+    let mut sec1 = Vec::with_capacity(65);
+    sec1.push(4);
+    sec1.extend_from_slice(x);
+    sec1.extend_from_slice(y);
+    p256::PublicKey::from_sec1_bytes(&sec1)
+        .map(|_| ())
+        .map_err(|e| WscdError::Crypto(format!("invalid P-256 public point: {e}")))
+}
 
 /// Width of one affine public-key coordinate for a key of `algorithm`, as
 /// this plugin stores it; `None` for an algorithm this plugin never holds.
@@ -274,12 +330,17 @@ impl Fido2SignPlugin {
     /// lifecycle bookkeeping (context ID -> which keys it owns) - no
     /// private key material. The caller should still protect this data
     /// (the credential handles are opaque authenticator secrets).
-    pub fn from_state(transport: Box<dyn Ctap2Transport>, state_bytes: &[u8]) -> Result<Self> {
+    pub fn from_state(
+        transport: Box<dyn Ctap2Transport>,
+        state_bytes: &[u8],
+        state_key: &[u8],
+    ) -> Result<Self> {
         // Each key's algorithm is settled and checked against its
         // coordinates while it is decoded (see `StoredFidoKeyRecord`), so an
         // unreadable record fails here, where the message can say what is
         // wrong, instead of later as a signature over the wrong curve.
-        let exported: ExportedPluginState = serde_json::from_slice(state_bytes)
+        let plaintext = crate::state::open("fido2", state_key, state_bytes)?;
+        let exported: ExportedPluginState = serde_json::from_slice(&plaintext)
             .map_err(|e| WscdError::Serialization(e.to_string()))?;
 
         Ok(Self {
@@ -329,7 +390,7 @@ impl Fido2SignPlugin {
     /// Locks `lifecycle` before `state` - the same order `register_lifecycle`
     /// uses when it holds both at once, so the two can never deadlock against
     /// each other regardless of call interleaving.
-    pub fn export_state(&self) -> Result<Vec<u8>> {
+    pub fn export_state(&self, state_key: &[u8]) -> Result<Vec<u8>> {
         let lifecycle = self.lock_lifecycle();
         let state = self.lock_state();
         // Deterministic wire order (oldest first, kid as tie-break), so two
@@ -340,7 +401,9 @@ impl Fido2SignPlugin {
             keys,
             lifecycle: lifecycle.clone(),
         };
-        serde_json::to_vec(&exported).map_err(|e| WscdError::Serialization(e.to_string()))
+        let plaintext =
+            serde_json::to_vec(&exported).map_err(|e| WscdError::Serialization(e.to_string()))?;
+        crate::state::seal("fido2", state_key, &plaintext)
     }
 
     /// Ids of the keys this plugin holds, for `WscdManager::bind_keys`
@@ -416,17 +479,20 @@ impl Fido2SignPlugin {
                 pub_y.len(),
             )));
         }
+        if key_algorithm == Algorithm::ES256 {
+            validate_p256_point(&pub_x, &pub_y)?;
+        }
         let now = Self::now_unix();
-        let has_dedicated_hardware_chain =
-            preview_sign_protocol::attestation_object_has_dedicated_hardware_chain(
-                &result.generated_key.attestation_object,
-            );
+        let has_dedicated_hardware_chain = false;
 
         // The kid is the public key's thumbprint, so the JWK comes first and
         // the record is filed under it.
         let mut stored = StoredFidoKey {
             kid: String::new(),
             credential_id: result.credential_id,
+            credential_public_key_cose: Some(result.credential_public_key_cose),
+            credential_algorithm: Some(result.credential_algorithm),
+            credential_rp_id: Some(result.credential_rp_id),
             key_handle: result.generated_key.key_handle,
             key_algorithm,
             pub_x,
@@ -458,6 +524,7 @@ impl Fido2SignPlugin {
         &self,
         kid: &KeyId,
         data: &[u8],
+        requested_algorithm: Algorithm,
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<(Signature, bool, Option<crate::factors::AuthFactor>)> {
@@ -470,14 +537,30 @@ impl Fido2SignPlugin {
             })
             .await;
 
-        let (credential_id, key_handle, arkg_kh_and_ctx, key_algorithm) = {
+        let (
+            credential_id,
+            credential_public_key_cose,
+            credential_algorithm,
+            credential_rp_id,
+            key_handle,
+            arkg_kh_and_ctx,
+            key_algorithm,
+            pub_x,
+            pub_y,
+        ) = {
             let state = self.lock_state();
             let key = Self::find_key(&state, kid)?;
+            crate::security::require_algorithm(key.key_algorithm, requested_algorithm)?;
             (
                 key.credential_id.clone(),
+                key.credential_public_key_cose.clone(),
+                key.credential_algorithm,
+                key.credential_rp_id.clone(),
                 key.key_handle.clone(),
                 key.arkg_kh_and_ctx.clone(),
                 key.key_algorithm,
+                key.pub_x.clone(),
+                key.pub_y.clone(),
             )
         };
 
@@ -532,7 +615,7 @@ impl Fido2SignPlugin {
             &credential_id,
             &SignInput {
                 key_handle,
-                tbs,
+                tbs: tbs.clone(),
                 // additionalArgs is a CBOR-encoded COSE Signing Arguments
                 // map {3: alg, -1: kh, -2: ctx} - see
                 // arkg::encode_arkg_sign_args's doc comment. This was a
@@ -564,16 +647,63 @@ impl Fido2SignPlugin {
             return Err(WscdError::AuthRequired);
         }
 
-        progress.on_progress(OperationProgress::Complete).await;
+        let credential_public_key_cose = credential_public_key_cose.ok_or_else(|| {
+            WscdError::Crypto(
+                "legacy FIDO2 record has no outer credential key; re-enroll before signing".into(),
+            )
+        })?;
+        let credential_algorithm = credential_algorithm.ok_or_else(|| {
+            WscdError::Crypto("FIDO2 record has no outer credential algorithm".into())
+        })?;
+        let credential_rp_id = credential_rp_id.ok_or_else(|| {
+            WscdError::Crypto("FIDO2 record has no outer credential RP ID".into())
+        })?;
+        preview_sign_protocol::verify_assertion(
+            &result,
+            &credential_public_key_cose,
+            credential_algorithm,
+            &credential_rp_id,
+            &challenge,
+        )?;
 
-        // ECDSA comes back DER-encoded; Schnorr-over-G1 is already two raw
-        // 32-octet scalars, and running it through the DER parser would
-        // fail on every valid signature.
-        let signature = Signature(if key_algorithm.signs_prehashed_input() {
-            preview_sign_protocol::validate_bls12381_schnorr_signature(&result.signature)?
-        } else {
-            preview_sign_protocol::der_signature_to_raw(&result.signature, key_algorithm)?
-        });
+        // Verify the extension signature against the exact key and digest
+        // requested above. BLS verification has no implementation in this
+        // crate, so that path fails closed rather than emitting unauthenticated
+        // bytes or possession evidence.
+        let signature = match key_algorithm {
+            Algorithm::ES256 => {
+                use p256::ecdsa::signature::hazmat::PrehashVerifier as _;
+
+                let raw =
+                    preview_sign_protocol::der_signature_to_raw(&result.signature, key_algorithm)?;
+                let parsed = p256::ecdsa::Signature::from_slice(&raw)
+                    .map_err(|e| WscdError::Crypto(format!("invalid P-256 signature: {e}")))?;
+                let mut sec1 = Vec::with_capacity(65);
+                sec1.push(4);
+                sec1.extend_from_slice(&pub_x);
+                sec1.extend_from_slice(&pub_y);
+                let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                    .map_err(|e| WscdError::Crypto(format!("invalid stored P-256 key: {e}")))?;
+                verifying_key.verify_prehash(&tbs, &parsed).map_err(|_| {
+                    WscdError::Crypto("previewSign signature verification failed".into())
+                })?;
+                Signature(raw)
+            }
+            Algorithm::Bls12381G1Schnorr => {
+                return Err(WscdError::Unsupported {
+                    plugin: self.id().to_string(),
+                    op: "verify BLS12-381 G1 previewSign signature".into(),
+                })
+            }
+            Algorithm::ES384 | Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 => {
+                return Err(WscdError::Unsupported {
+                    plugin: self.id().to_string(),
+                    op: format!("verify {key_algorithm} previewSign signature"),
+                })
+            }
+        };
+
+        progress.on_progress(OperationProgress::Complete).await;
         Ok((signature, result.user_verified, result.verified_factor))
     }
 }
@@ -741,11 +871,14 @@ impl WscdPlugin for Fido2SignPlugin {
         &self,
         kid: &KeyId,
         data: &[u8],
-        _algorithm: Algorithm,
+        algorithm: Algorithm,
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
     ) -> Result<Signature> {
-        Ok(self.sign_inner(kid, data, auth, progress).await?.0)
+        Ok(self
+            .sign_inner(kid, data, algorithm, auth, progress)
+            .await?
+            .0)
     }
 
     /// Possession `key_in_local_external_wscd`, plus a second category
@@ -770,7 +903,7 @@ impl WscdPlugin for Fido2SignPlugin {
         &self,
         kid: &KeyId,
         data: &[u8],
-        _algorithm: Algorithm,
+        algorithm: Algorithm,
         options: &SignOptions,
         auth: &dyn AuthCallback,
         progress: &dyn ProgressCallback,
@@ -786,8 +919,9 @@ impl WscdPlugin for Fido2SignPlugin {
             });
         }
         let recorder = RecordingAuth::new(auth);
-        let (signature, user_verified, verified_factor) =
-            self.sign_inner(kid, data, &recorder, progress).await?;
+        let (signature, user_verified, verified_factor) = self
+            .sign_inner(kid, data, algorithm, &recorder, progress)
+            .await?;
         // A verification factor is claimed only for an assertion that
         // CONFIRMS user verification: the PIN we collected, or the UV a
         // UV-performing transport ran, counts only if the authenticator
@@ -908,25 +1042,12 @@ impl WscdPlugin for Fido2SignPlugin {
 
     fn security_properties(&self, kid: &KeyId) -> Result<SecurityProperties> {
         let state = self.lock_state();
-        let key = Self::find_key(&state, kid)?;
-        // FIDO2 authenticator — hardware-backed key either way
-        // (`KeyStorageType::Hardware` is about WHERE the key material lives,
-        // never in question for this plugin). `certification` instead
-        // depends on what the authenticator's OWN attestation object
-        // actually proved at generation time (see
-        // `has_dedicated_hardware_chain`'s doc comment): a real `x5c` chain
-        // means a genuine hardware authenticator asserted its identity, and
-        // FIDO2 hardware authenticators carrying one are virtually always a
-        // dedicated secure element (never a shared-TEE device) — so that
-        // case is `AttestedDedicatedHardware`. A `"none"`/self-attestation
-        // statement (or no attestation object at all) proves nothing
-        // independently checkable, so it is `Unattested`.
-        // Re-read the stored attestation object rather than trusting only
-        // the legacy boolean: android-key needs the KeyMint extension to
-        // distinguish StrongBox (dedicated) from a TEE (shared), including
-        // for state exported before that parser existed (#146).
-        let certification =
-            preview_sign_protocol::attestation_object_certification_level(&key.attestation_object);
+        let _key = Self::find_key(&state, kid)?;
+        // The raw attestation object (including parsed Android KeyMint
+        // evidence from #146) remains available to a relying party, but no
+        // local chain/signature/AAGUID verification exists. Therefore
+        // previewSign never satisfies either attested assurance level (H1).
+        let certification = CertificationLevel::Unattested;
         Ok(SecurityProperties {
             key_storage: KeyStorageType::Hardware,
             user_authentication: vec![],
@@ -1094,14 +1215,41 @@ mod state_persistence_tests {
         }
     }
 
+    fn valid_p256_coordinates() -> (Vec<u8>, Vec<u8>) {
+        let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let point = p256::PublicKey::from(key.verifying_key()).to_sec1_point(false);
+        (point.x().unwrap().to_vec(), point.y().unwrap().to_vec())
+    }
+
+    fn restore(
+        transport: Box<dyn Ctap2Transport>,
+        plaintext: &[u8],
+        state_key: &[u8],
+    ) -> Result<Fido2SignPlugin> {
+        let sealed = if plaintext.starts_with(b"{\"keys\"") {
+            crate::state::seal("fido2", state_key, plaintext)?
+        } else {
+            plaintext.to_vec()
+        };
+        Fido2SignPlugin::from_state(transport, &sealed, state_key)
+    }
+
     fn stored_key(key_algorithm: Algorithm, width: usize, cose_alg: i64) -> StoredFidoKey {
+        let (pub_x, pub_y) = if key_algorithm == Algorithm::ES256 && width == P256_COORDINATE_LEN {
+            valid_p256_coordinates()
+        } else {
+            (vec![0xa1u8; width], vec![0xa2u8; width])
+        };
         StoredFidoKey {
             kid: "fido-0".to_string(),
             credential_id: vec![],
+            credential_public_key_cose: None,
+            credential_algorithm: None,
+            credential_rp_id: None,
             key_handle: vec![],
             key_algorithm,
-            pub_x: vec![0xa1u8; width],
-            pub_y: vec![0xa2u8; width],
+            pub_x,
+            pub_y,
             algorithm: cose_alg,
             attestation_object: vec![],
             has_dedicated_hardware_chain: false,
@@ -1113,9 +1261,10 @@ mod state_persistence_tests {
 
     fn load_keys(keys: serde_json::Value) -> Result<Fido2SignPlugin> {
         let blob = serde_json::json!({ "keys": keys });
-        Fido2SignPlugin::from_state(
+        restore(
             Box::new(UnusedTransport),
             serde_json::to_vec(&blob).unwrap().as_slice(),
+            &[7u8; 32],
         )
     }
 
@@ -1139,11 +1288,9 @@ mod state_persistence_tests {
             0,
         ] {
             let key = stored_key(Algorithm::Bls12381G1Schnorr, 48, alg);
-            let plugin = load_keys(serde_json::json!([key])).unwrap();
-            assert_eq!(
-                listed_algorithm(&plugin).await,
-                Algorithm::Bls12381G1Schnorr,
-                "a key recorded as BLS stays BLS whatever alg {alg} says"
+            assert!(
+                load_keys(serde_json::json!([key])).is_err(),
+                "BLS state fails closed until its points can be validated (alg {alg})"
             );
         }
         let plugin = load_keys(serde_json::json!([stored_key(Algorithm::ES256, 32, -7)])).unwrap();
@@ -1186,18 +1333,23 @@ mod state_persistence_tests {
             key
         };
 
-        for (width, expected) in [(32, Algorithm::ES256), (48, Algorithm::Bls12381G1Schnorr)] {
-            let plugin = load_keys(serde_json::json!([legacy(width)])).unwrap();
-            assert_eq!(listed_algorithm(&plugin).await, expected);
-
-            let exported: serde_json::Value =
-                serde_json::from_slice(&plugin.export_state().unwrap()).unwrap();
-            assert_eq!(
-                exported["keys"][0]["key_algorithm"],
-                serde_json::to_value(expected).unwrap(),
-                "the re-exported record names its algorithm"
-            );
-        }
+        let plugin = load_keys(serde_json::json!([legacy(32)])).unwrap();
+        assert_eq!(listed_algorithm(&plugin).await, Algorithm::ES256);
+        let exported: serde_json::Value = serde_json::from_slice(
+            &crate::state::open(
+                "fido2",
+                &[7u8; 32],
+                &plugin.export_state(&[7u8; 32]).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            exported["keys"][0]["key_algorithm"],
+            serde_json::to_value(Algorithm::ES256).unwrap(),
+            "the re-exported record names its algorithm"
+        );
+        assert!(load_keys(serde_json::json!([legacy(48)])).is_err());
 
         assert!(
             load_keys(serde_json::json!([legacy(40)])).is_err(),
@@ -1216,14 +1368,18 @@ mod state_persistence_tests {
                 key_ids: vec![KeyId("fido-0".to_string())],
             },
         );
+        let (pub_x, pub_y) = valid_p256_coordinates();
         ExportedPluginState {
             keys: vec![StoredFidoKey {
                 kid: "fido-0".to_string(),
                 credential_id: vec![1, 2, 3],
+                credential_public_key_cose: None,
+                credential_algorithm: None,
+                credential_rp_id: None,
                 key_handle: vec![4, 5, 6],
                 key_algorithm: Algorithm::ES256,
-                pub_x: vec![0u8; 32],
-                pub_y: vec![0u8; 32],
+                pub_x,
+                pub_y,
                 algorithm: -7,
                 attestation_object: vec![7, 8, 9],
                 has_dedicated_hardware_chain: false,
@@ -1239,7 +1395,7 @@ mod state_persistence_tests {
     fn export_state_round_trips_keys_and_lifecycle() {
         let exported = sample_exported_state();
         let bytes = serde_json::to_vec(&exported).unwrap();
-        let plugin = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
+        let plugin = restore(Box::new(UnusedTransport), &bytes, &[7u8; 32]).unwrap();
 
         let state = plugin.state.lock().unwrap();
         assert_eq!(state.keys.len(), 1);
@@ -1257,8 +1413,11 @@ mod state_persistence_tests {
         );
         drop(lifecycle);
 
-        let re_exported_bytes = plugin.export_state().unwrap();
-        let re_exported: ExportedPluginState = serde_json::from_slice(&re_exported_bytes).unwrap();
+        let re_exported_bytes = plugin.export_state(&[7u8; 32]).unwrap();
+        let re_exported: ExportedPluginState = serde_json::from_slice(
+            &crate::state::open("fido2", &[7u8; 32], &re_exported_bytes).unwrap(),
+        )
+        .unwrap();
         assert_eq!(re_exported.keys.len(), 1);
         assert_eq!(re_exported.lifecycle.len(), 1);
     }
@@ -1274,7 +1433,7 @@ mod state_persistence_tests {
         exported.keys.push(second);
         let bytes = serde_json::to_vec(&exported).unwrap();
 
-        let plugin = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
+        let plugin = restore(Box::new(UnusedTransport), &bytes, &[7u8; 32]).unwrap();
         let state = plugin.state.lock().unwrap();
         assert_eq!(state.keys.len(), 1);
         assert_eq!(
@@ -1292,8 +1451,12 @@ mod state_persistence_tests {
     fn old_state_without_lifecycle_field_still_loads() {
         // Simulates a blob exported before `lifecycle` existed on the wire.
         let legacy_json = r#"{"keys":[],"next_id":0}"#;
-        let plugin =
-            Fido2SignPlugin::from_state(Box::new(UnusedTransport), legacy_json.as_bytes()).unwrap();
+        let plugin = restore(
+            Box::new(UnusedTransport),
+            legacy_json.as_bytes(),
+            &[7u8; 32],
+        )
+        .unwrap();
         assert!(plugin.lifecycle.lock().unwrap().is_empty());
     }
 
@@ -1333,15 +1496,12 @@ mod state_persistence_tests {
         exported.keys.push(no_chain);
 
         let bytes = serde_json::to_vec(&exported).unwrap();
-        let plugin = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
+        let plugin = restore(Box::new(UnusedTransport), &bytes, &[7u8; 32]).unwrap();
 
         let with_chain = plugin
             .security_properties(&KeyId("fido-real-chain".to_string()))
             .unwrap();
-        assert_eq!(
-            with_chain.certification,
-            CertificationLevel::AttestedDedicatedHardware
-        );
+        assert_eq!(with_chain.certification, CertificationLevel::Unattested);
 
         let without_chain = plugin
             .security_properties(&KeyId("fido-no-chain".to_string()))
@@ -1379,6 +1539,9 @@ mod state_persistence_tests {
 
         let with_chain_result = preview_sign_protocol::MakeCredentialResult {
             credential_id: b"cred-with-chain".to_vec(),
+            credential_public_key_cose: vec![],
+            credential_algorithm: -7,
+            credential_rp_id: RAW_SIGN_RP_ID.to_string(),
             generated_key: preview_sign_protocol::GeneratedKey {
                 key_handle: b"kh-1".to_vec(),
                 public_key_cose: vec![],
@@ -1400,8 +1563,8 @@ mod state_persistence_tests {
             .store_generated_key(
                 with_chain_result,
                 Algorithm::ES256,
-                vec![0u8; 32],
-                vec![1u8; 32],
+                valid_p256_coordinates().0,
+                valid_p256_coordinates().1,
                 None,
                 b"client-data-hash-1",
             )
@@ -1409,12 +1572,15 @@ mod state_persistence_tests {
         let props = plugin.security_properties(&generated.kid).unwrap();
         assert_eq!(
             props.certification,
-            CertificationLevel::AttestedDedicatedHardware,
-            "a real x5c in the stored attestation object must end up as AttestedDedicatedHardware"
+            CertificationLevel::Unattested,
+            "x5c bytes alone must never end up as attested dedicated hardware"
         );
 
         let no_chain_result = preview_sign_protocol::MakeCredentialResult {
             credential_id: b"cred-no-chain".to_vec(),
+            credential_public_key_cose: vec![],
+            credential_algorithm: -7,
+            credential_rp_id: RAW_SIGN_RP_ID.to_string(),
             generated_key: preview_sign_protocol::GeneratedKey {
                 key_handle: b"kh-2".to_vec(),
                 public_key_cose: vec![],
@@ -1426,8 +1592,8 @@ mod state_persistence_tests {
             .store_generated_key(
                 no_chain_result,
                 Algorithm::ES256,
-                vec![2u8; 32],
-                vec![3u8; 32],
+                valid_p256_coordinates().0,
+                valid_p256_coordinates().1,
                 None,
                 b"client-data-hash-2",
             )
@@ -1448,6 +1614,9 @@ mod state_persistence_tests {
         let plugin = Fido2SignPlugin::new(Box::new(UnusedTransport));
         let result = || preview_sign_protocol::MakeCredentialResult {
             credential_id: b"cred".to_vec(),
+            credential_public_key_cose: vec![],
+            credential_algorithm: -7,
+            credential_rp_id: RAW_SIGN_RP_ID.to_string(),
             generated_key: preview_sign_protocol::GeneratedKey {
                 key_handle: b"kh".to_vec(),
                 public_key_cose: vec![],
@@ -1466,8 +1635,8 @@ mod state_persistence_tests {
             assert!(matches!(err, WscdError::Crypto(_)), "got {err:?}");
         }
         assert!(plugin.lock_state().keys.is_empty());
-        let exported = plugin.export_state().unwrap();
-        Fido2SignPlugin::from_state(Box::new(UnusedTransport), &exported).unwrap();
+        let exported = plugin.export_state(&[7u8; 32]).unwrap();
+        restore(Box::new(UnusedTransport), &exported, &[7u8; 32]).unwrap();
     }
 
     /// A blob exported before `has_dedicated_hardware_chain` existed on the
@@ -1475,16 +1644,17 @@ mod state_persistence_tests {
     /// `AttestedDedicatedHardware` just because the field is missing.
     #[test]
     fn old_state_without_chain_flag_field_fails_closed_to_unattested() {
-        let coordinate = vec![0u8; 32];
+        let (x, y) = valid_p256_coordinates();
         let legacy = serde_json::json!({"keys": [{
             "kid": "fido-0", "credential_id": [1, 2, 3], "key_handle": [4, 5, 6],
-            "pub_x": coordinate.clone(), "pub_y": coordinate, "algorithm": -7,
+            "pub_x": x, "pub_y": y, "algorithm": -7,
             "attestation_object": [7, 8, 9], "client_data_hash": [10, 11, 12],
             "created_at": 1_700_000_000
         }]});
-        let plugin = Fido2SignPlugin::from_state(
+        let plugin = restore(
             Box::new(UnusedTransport),
             serde_json::to_vec(&legacy).unwrap().as_slice(),
+            &[7u8; 32],
         )
         .unwrap();
         let props = plugin
@@ -1503,7 +1673,7 @@ mod state_persistence_tests {
         use crate::types::KeyStorageType;
 
         let bytes = serde_json::to_vec(&sample_exported_state()).unwrap();
-        let fido2 = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
+        let fido2 = restore(Box::new(UnusedTransport), &bytes, &[7u8; 32]).unwrap();
         let kids = fido2.key_ids();
         assert_eq!(kids, vec![KeyId("fido-0".to_string())]);
 
@@ -1531,7 +1701,7 @@ mod state_persistence_tests {
     #[tokio::test]
     async fn lifecycle_refuses_algorithms_previewsign_cannot_make() {
         let bytes = serde_json::to_vec(&sample_exported_state()).unwrap();
-        let plugin = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
+        let plugin = restore(Box::new(UnusedTransport), &bytes, &[7u8; 32]).unwrap();
         for algorithm in [
             Algorithm::ES384,
             Algorithm::EdDSA,
@@ -1575,7 +1745,7 @@ mod state_persistence_tests {
     async fn destroy_lifecycle_works_against_a_restored_plugin() {
         let exported = sample_exported_state();
         let bytes = serde_json::to_vec(&exported).unwrap();
-        let plugin = Fido2SignPlugin::from_state(Box::new(UnusedTransport), &bytes).unwrap();
+        let plugin = restore(Box::new(UnusedTransport), &bytes, &[7u8; 32]).unwrap();
 
         let request = DestroyLifecycleRequest {
             plugin_id: "fido2".to_string(),

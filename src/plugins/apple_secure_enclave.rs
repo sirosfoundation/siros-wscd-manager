@@ -88,29 +88,54 @@ impl AppleSecureEnclavePlugin {
     }
 
     /// Restore from a previously [`Self::export_container`]-exported blob.
-    pub fn from_container(
+    pub async fn from_container(
         callback: Box<dyn SecureEnclaveCallback>,
         container: &[u8],
+        state_key: &[u8],
     ) -> Result<Self> {
-        let exported: ExportedContainer = serde_json::from_slice(container)
+        let plaintext = crate::state::open("apple-se", state_key, container)?;
+        let exported: ExportedContainer = serde_json::from_slice(&plaintext)
             .map_err(|e| WscdError::Serialization(e.to_string()))?;
+        let mut keys = HashMap::with_capacity(exported.keys.len());
+        for (kid, key) in exported.keys {
+            if !key.key_tag.starts_with("apple-se-tag-") {
+                return Err(WscdError::Serialization(format!(
+                    "stored key '{kid}' has a tag outside this plugin's namespace"
+                )));
+            }
+            let jwk = Self::public_key_jwk(&key.pub_x, &key.pub_y);
+            crate::security::validate_ec_public_jwk(&jwk, Algorithm::ES256)?;
+            let thumbprint = crate::plugins::jwk_thumbprint(&jwk)?;
+            if kid != thumbprint {
+                return Err(WscdError::Serialization(format!(
+                    "stored key '{kid}' does not match its public-key thumbprint"
+                )));
+            }
+            let live = callback.public_key(&key.key_tag).await?;
+            if live.x != key.pub_x || live.y != key.pub_y {
+                return Err(WscdError::Serialization(format!(
+                    "stored key '{kid}' does not match the live Secure Enclave key"
+                )));
+            }
+            keys.insert(kid, key);
+        }
         Ok(Self {
             callback,
-            state: Mutex::new(PluginState {
-                keys: exported.keys,
-            }),
+            state: Mutex::new(PluginState { keys }),
         })
     }
 
     /// Export the key registry (Keychain tags + public keys only, no
     /// private material) as JSON bytes, for the host app to persist and
     /// restore via [`Self::from_container`] on next launch.
-    pub fn export_container(&self) -> Result<Vec<u8>> {
+    pub fn export_container(&self, state_key: &[u8]) -> Result<Vec<u8>> {
         let state = self.lock_state();
         let exported = ExportedContainer {
             keys: state.keys.clone(),
         };
-        serde_json::to_vec(&exported).map_err(|e| WscdError::Serialization(e.to_string()))
+        let plaintext =
+            serde_json::to_vec(&exported).map_err(|e| WscdError::Serialization(e.to_string()))?;
+        crate::state::seal("apple-se", state_key, &plaintext)
     }
 
     /// Lock `state`, recovering from poison instead of propagating it -
@@ -206,6 +231,7 @@ impl WscdPlugin for AppleSecureEnclavePlugin {
         let key_tag = Self::random_key_tag();
         let public_key = self.callback.generate_key(&key_tag).await?;
         let jwk = Self::public_key_jwk(&public_key.x, &public_key.y);
+        crate::security::validate_ec_public_jwk(&jwk, Algorithm::ES256)?;
         let kid = crate::plugins::jwk_thumbprint(&jwk)?;
         {
             let mut state = self.lock_state();
@@ -261,6 +287,7 @@ impl WscdPlugin for AppleSecureEnclavePlugin {
         };
 
         let sig_bytes = self.callback.sign(&key_tag, data).await?;
+        let sig_bytes = crate::security::canonicalize_ecdsa_raw(&sig_bytes, Algorithm::ES256)?;
 
         progress.on_progress(OperationProgress::Complete).await;
 
@@ -429,6 +456,7 @@ impl WscdPlugin for AppleSecureEnclavePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::elliptic_curve::sec1::ToSec1Point;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct FakeAuth;
@@ -463,14 +491,14 @@ mod tests {
     /// verification on the Swift side can confirm.
     struct FakeSecureEnclave {
         next: AtomicU64,
-        live_tags: Mutex<std::collections::HashSet<String>>,
+        live_tags: Mutex<HashMap<String, p256::ecdsa::SigningKey>>,
     }
 
     impl FakeSecureEnclave {
         fn new() -> Self {
             Self {
                 next: AtomicU64::new(0),
-                live_tags: Mutex::new(std::collections::HashSet::new()),
+                live_tags: Mutex::new(HashMap::new()),
             }
         }
     }
@@ -482,28 +510,48 @@ mod tests {
             key_tag: &str,
         ) -> Result<crate::callbacks::SecureEnclavePublicKey> {
             let n = self.next.fetch_add(1, Ordering::SeqCst);
-            self.live_tags.lock().unwrap().insert(key_tag.to_string());
+            let mut secret = [0u8; 32];
+            secret[..8].copy_from_slice(&(n + 1).to_be_bytes());
+            let signing_key = p256::ecdsa::SigningKey::from_slice(&secret).unwrap();
+            let point = p256::PublicKey::from(signing_key.verifying_key()).to_sec1_point(false);
+            let public_key = crate::callbacks::SecureEnclavePublicKey {
+                x: point.x().unwrap().to_vec(),
+                y: point.y().unwrap().to_vec(),
+            };
+            self.live_tags
+                .lock()
+                .unwrap()
+                .insert(key_tag.to_string(), signing_key);
+            Ok(public_key)
+        }
+
+        async fn public_key(
+            &self,
+            key_tag: &str,
+        ) -> Result<crate::callbacks::SecureEnclavePublicKey> {
+            let keys = self.live_tags.lock().unwrap();
+            let key = keys.get(key_tag).ok_or_else(|| WscdError::KeyNotFound {
+                kid: key_tag.to_string(),
+            })?;
+            let point = p256::PublicKey::from(key.verifying_key()).to_sec1_point(false);
             Ok(crate::callbacks::SecureEnclavePublicKey {
-                x: vec![n as u8; 32],
-                y: vec![(n + 1) as u8; 32],
+                x: point.x().unwrap().to_vec(),
+                y: point.y().unwrap().to_vec(),
             })
         }
 
         async fn sign(&self, key_tag: &str, data: &[u8]) -> Result<Vec<u8>> {
-            if !self.live_tags.lock().unwrap().contains(key_tag) {
-                return Err(WscdError::KeyNotFound {
-                    kid: key_tag.to_string(),
-                });
-            }
-            // Not a real signature - just proves the right tag/data made it
-            // through the plugin to the callback.
-            let mut out = vec![0u8; 64];
-            out[..data.len().min(64)].copy_from_slice(&data[..data.len().min(64)]);
-            Ok(out)
+            use p256::ecdsa::signature::Signer as _;
+            let keys = self.live_tags.lock().unwrap();
+            let key = keys.get(key_tag).ok_or_else(|| WscdError::KeyNotFound {
+                kid: key_tag.to_string(),
+            })?;
+            let signature: p256::ecdsa::Signature = key.sign(data);
+            Ok(signature.to_bytes().to_vec())
         }
 
         async fn delete_key(&self, key_tag: &str) -> Result<()> {
-            if !self.live_tags.lock().unwrap().remove(key_tag) {
+            if self.live_tags.lock().unwrap().remove(key_tag).is_none() {
                 return Err(WscdError::KeyNotFound {
                     kid: key_tag.to_string(),
                 });
@@ -529,6 +577,12 @@ mod tests {
             key_tag: &str,
         ) -> Result<crate::callbacks::SecureEnclavePublicKey> {
             (**self).generate_key(key_tag).await
+        }
+        async fn public_key(
+            &self,
+            key_tag: &str,
+        ) -> Result<crate::callbacks::SecureEnclavePublicKey> {
+            (**self).public_key(key_tag).await
         }
         async fn sign(&self, key_tag: &str, data: &[u8]) -> Result<Vec<u8>> {
             (**self).sign(key_tag, data).await
@@ -600,7 +654,20 @@ mod tests {
             )
             .await
             .expect("sign should succeed for a live key");
-        assert_eq!(&sig.0[..5], b"hello");
+        use p256::ecdsa::signature::Verifier as _;
+        let jwk = plugin.export_public_key(&key.kid).await.unwrap();
+        let x = Base64UrlUnpadded::decode_vec(jwk["x"].as_str().unwrap()).unwrap();
+        let y = Base64UrlUnpadded::decode_vec(jwk["y"].as_str().unwrap()).unwrap();
+        let mut sec1 = vec![4];
+        sec1.extend_from_slice(&x);
+        sec1.extend_from_slice(&y);
+        let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1).unwrap();
+        verifying_key
+            .verify(
+                b"hello",
+                &p256::ecdsa::Signature::from_slice(&sig.0).unwrap(),
+            )
+            .unwrap();
 
         let unknown = KeyId("apple-se-does-not-exist".to_string());
         let err = plugin
@@ -644,7 +711,7 @@ mod tests {
             .key_tag
             .clone();
         assert!(
-            enclave.live_tags.lock().unwrap().contains(&key_tag),
+            enclave.live_tags.lock().unwrap().contains_key(&key_tag),
             "sanity: the real tag must be live in the enclave before delete"
         );
 
@@ -654,7 +721,7 @@ mod tests {
             .expect("delete should succeed once");
 
         assert!(
-            !enclave.live_tags.lock().unwrap().contains(&key_tag),
+            !enclave.live_tags.lock().unwrap().contains_key(&key_tag),
             "the real enclave tag must be gone after a successful delete, \
              not just the plugin's own registry entry"
         );
@@ -711,23 +778,23 @@ mod tests {
 
     #[tokio::test]
     async fn export_and_restore_container_round_trips_the_registry() {
-        let plugin = plugin();
+        let host = std::sync::Arc::new(FakeSecureEnclave::new());
+        let plugin = AppleSecureEnclavePlugin::new(Box::new(host.clone()));
         let key = plugin
             .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
             .await
             .unwrap();
-        let container = plugin.export_container().unwrap();
+        let container = plugin.export_container(&[7u8; 32]).unwrap();
 
         // A fresh callback (simulating process restart) that already knows
         // about the tag the first plugin generated - mirrors how a real
         // Secure Enclave key tag survives process restart (it's in the
         // Keychain) even though this fake's live_tags map doesn't persist
         // on its own.
-        let restored = AppleSecureEnclavePlugin::from_container(
-            Box::new(FakeSecureEnclave::new()),
-            &container,
-        )
-        .expect("restoring from an exported container should succeed");
+        let restored =
+            AppleSecureEnclavePlugin::from_container(Box::new(host), &container, &[7u8; 32])
+                .await
+                .expect("restoring from an exported container should succeed");
 
         let jwk = restored
             .export_public_key(&key.kid)
@@ -735,5 +802,50 @@ mod tests {
             .expect("the restored plugin should still know this key's public JWK");
         assert_eq!(jwk["kty"], "EC");
         assert_eq!(jwk["crv"], "P-256");
+    }
+
+    /// H3: a modified key tag cannot redirect signing/deletion to another
+    /// Secure Enclave key while retaining the victim's public metadata.
+    #[tokio::test]
+    async fn restore_rejects_a_key_tag_substitution() {
+        let host = std::sync::Arc::new(FakeSecureEnclave::new());
+        let plugin = AppleSecureEnclavePlugin::new(Box::new(host.clone()));
+        plugin
+            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .await
+            .unwrap();
+        plugin
+            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .await
+            .unwrap();
+        let container = plugin.export_container(&[7u8; 32]).unwrap();
+        let plaintext = crate::state::open("apple-se", &[7u8; 32], &container).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
+        let tags: Vec<String> = json["keys"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|key| key["key_tag"].as_str().unwrap().to_string())
+            .collect();
+        let first_kid = json["keys"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        json["keys"][&first_kid]["key_tag"] = if tags[0] == json["keys"][&first_kid]["key_tag"] {
+            tags[1].clone().into()
+        } else {
+            tags[0].clone().into()
+        };
+        let modified =
+            crate::state::seal("apple-se", &[7u8; 32], &serde_json::to_vec(&json).unwrap())
+                .unwrap();
+        let error = AppleSecureEnclavePlugin::from_container(Box::new(host), &modified, &[7u8; 32])
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("live Secure Enclave"));
     }
 }

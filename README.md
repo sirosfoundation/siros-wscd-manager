@@ -28,7 +28,7 @@ Pluggable WSCD (Wallet Secure Cryptographic Device) manager for the SIROS EUDI w
 
 | Plugin | Backend | Auth | Status |
 | ------ | ------- | ---- | ------ |
-| `softkey` | Software P-256/P-384/Ed25519 container (host must JWE-encrypt before persisting) | None | ✅ Implemented |
+| `softkey` | Software P-256/P-384/Ed25519 container (export + caller-side privatedata/JWE wrapping is the production persistence contract) | None | ✅ Implemented |
 | `r2ps` | Remote PKCS#11 HSM via R2PS | OPAQUE / WebAuthn | ✅ Implemented (feature-gated) |
 | `fido2` | Yubico previewSign (CTAP2 rawSign) | FIDO2 | ✅ Implemented |
 
@@ -90,7 +90,8 @@ come in through the FIDO2 previewSign plugin over the browser's WebAuthn API:
 
 ```js
 const mgr = new WscdManagerJs();                 // plugins: ["softkey"]
-mgr.registerFido2();                             // or registerFido2WithState(savedBlob)
+const stateKey = /* 32-byte key supplied by the caller's protected state layer */;
+mgr.registerFido2();                             // or registerFido2WithState(savedBlob, stateKey)
 mgr.pluginIds();                                 // ["fido2", "softkey"]
 
 const swKid = await mgr.generateKey("ES384");    // softkey (the default): "ES256", "ES384", "Ed25519" or the legacy "EdDSA"
@@ -111,9 +112,11 @@ await mgr.registerLifecycle({plugin_id: "softkey", context_id: "ctx", factor_kin
 await mgr.activateLifecycle({plugin_id: "softkey", context_id: "ctx"});
 await mgr.lifecycleStatus("softkey", "ctx");
 
-// Persist both, inside the PRF-sealed private-data container:
+// Production persistence: export the plaintext ONLY into the caller's
+// privatedata-spec/JWE wrapping layer, sealed with passkey-PRF-derived keys.
+// wscd-manager deliberately does not add a second JWE layer.
 const softkeyContainer = mgr.exportContainer();
-const fido2State = mgr.exportFido2State();        // credential handles + public keys, no private material
+const fido2State = mgr.exportFido2State(stateKey); // AEAD-sealed handles + public keys
 ```
 
 The npm package also exports a hand-written `WscdManager` TypeScript wrapper.
@@ -129,6 +132,12 @@ ARKG is **not** a standalone public API on either surface: it is internal to
 previewSign and needs a separate protocol contract before any export. See
 [`docs/wallet-frontend-migration.md`](docs/wallet-frontend-migration.md) for
 the migration status and task disposition (#66, including W-7).
+
+The legacy `plugins.softkey.keys_file` plaintext path is unavailable in normal
+builds. It exists only for development/tests with BOTH the non-default
+`dev-plaintext-softkey-file` feature and the explicit
+`allow_plaintext_softkey_file` config opt-in; enabling it emits a loud security
+warning. It is not a production alternative to export+wrap.
 
 ## Building
 
@@ -169,7 +178,7 @@ src/
 
 | Feature | Default | Description |
 | ------- | :-----: | ----------- |
-| `plugin-softkey` | ✅ | Software key store (JWE-encrypted P-256/P-384/Ed25519 container) |
+| `plugin-softkey` | ✅ | Software key store (P-256/P-384/Ed25519; caller seals the exported container) |
 | `plugin-r2ps` | | Remote PKCS#11 HSM signing via [r2ps-client](https://github.com/sirosfoundation/r2ps-client) |
 | `plugin-fido2` | | Yubico previewSign / CTAP2 rawSign |
 

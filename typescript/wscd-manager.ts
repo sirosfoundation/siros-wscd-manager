@@ -77,9 +77,12 @@ export class WscdManager {
     if (container !== undefined) this.inner.importContainer(container);
   }
 
-  registerFido2(state?: Uint8Array): void {
+  registerFido2(): void;
+  registerFido2(state: Uint8Array, stateKey: Uint8Array): void;
+  registerFido2(state?: Uint8Array, stateKey?: Uint8Array): void {
     if (state === undefined) this.inner.registerFido2();
-    else this.inner.registerFido2WithState(state);
+    else if (stateKey !== undefined) this.inner.registerFido2WithState(state, stateKey);
+    else throw new Error("stateKey is required when restoring FIDO2 state");
   }
 
   private async generated(kid: string): Promise<GeneratedKey> {
@@ -110,7 +113,7 @@ export class WscdManager {
     return this.inner.securityProperties(kid) as SecurityProperties;
   }
   exportContainer(): Uint8Array { return this.inner.exportContainer(); }
-  exportFido2State(): Uint8Array { return this.inner.exportFido2State(); }
+  exportFido2State(stateKey: Uint8Array): Uint8Array { return this.inner.exportFido2State(stateKey); }
 
   async registerLifecycle(request: RegisterLifecycleRequest): Promise<LifecycleOutcome> {
     return await this.inner.registerLifecycle(request) as LifecycleOutcome;

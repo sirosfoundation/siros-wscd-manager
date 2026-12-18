@@ -118,7 +118,7 @@ fn fresh_manager_has_only_softkey() {
         js_array_of_strings(&mgr.plugin_ids().unwrap()),
         vec!["softkey".to_string()]
     );
-    let err = mgr.export_fido2_state();
+    let err = mgr.export_fido2_state(&[7u8; 32]);
     assert!(
         err.is_err(),
         "exportFido2State before registerFido2 must be an error, not a panic"
@@ -182,26 +182,34 @@ async fn register_fido2_makes_the_plugin_reachable_from_js() {
 fn fido2_state_round_trips_through_export_and_register_with_state() {
     let mgr1 = WscdManagerJs::new().expect("construct manager 1");
     mgr1.register_fido2().expect("register fido2");
-    let state = mgr1.export_fido2_state().expect("export empty fido2 state");
+    let state = mgr1
+        .export_fido2_state(&[7u8; 32])
+        .expect("export empty fido2 state");
     assert!(
         !state.is_empty(),
         "even an empty key set serialises to something"
     );
 
     let mgr2 = WscdManagerJs::new().expect("construct manager 2");
-    mgr2.register_fido2_with_state(&state)
+    mgr2.register_fido2_with_state(&state, &[7u8; 32])
         .expect("restore fido2 plugin from exported state");
     assert_eq!(
         js_array_of_strings(&mgr2.plugin_ids().unwrap()),
         vec!["fido2".to_string(), "softkey".to_string()]
     );
-    assert_eq!(
-        mgr2.export_fido2_state().unwrap(),
-        state,
-        "restored state re-exports byte-identical"
+    let resealed = mgr2.export_fido2_state(&[7u8; 32]).unwrap();
+    assert_ne!(
+        resealed, state,
+        "AEAD re-export uses a fresh nonce, not byte-identical ciphertext"
     );
+    assert!(mgr2
+        .register_fido2_with_state(&resealed, &[7u8; 32])
+        .is_ok());
+    assert!(mgr2
+        .register_fido2_with_state(&resealed, &[8u8; 32])
+        .is_err());
 
-    let garbage = mgr2.register_fido2_with_state(b"not a state blob");
+    let garbage = mgr2.register_fido2_with_state(b"not a state blob", &[7u8; 32]);
     assert!(garbage.is_err(), "a corrupt blob is an error, not a panic");
 }
 
@@ -283,11 +291,10 @@ async fn ed25519_is_served_and_ed448_is_refused_by_name() {
 async fn list_keys_returns_plain_key_info_with_plugin_attribution() {
     let mgr = WscdManagerJs::new().unwrap();
     let softkey = mgr.generate_key("ES256").await.unwrap();
-    let fido2_state = br#"{"keys":[{"kid":"stored-fido2","credential_id":[1],"key_handle":[2],"key_algorithm":"ES256","pub_x":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1],"pub_y":[2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2],"algorithm":-65539,"attestation_object":[],"has_dedicated_hardware_chain":false,"client_data_hash":[],"arkg_kh_and_ctx":null,"created_at":7}],"lifecycle":{}}"#;
-    mgr.register_fido2_with_state(fido2_state).unwrap();
+    mgr.register_fido2().unwrap();
 
     let keys = js_sys::Array::from(&mgr.list_keys().await.unwrap());
-    assert_eq!(keys.length(), 2);
+    assert_eq!(keys.length(), 1);
     let mut seen = std::collections::HashMap::new();
     for key in keys.iter() {
         assert!(!key.is_instance_of::<js_sys::Map>());
@@ -296,14 +303,6 @@ async fn list_keys_returns_plain_key_info_with_plugin_attribution() {
         assert!(js_sys::Reflect::has(&key, &JsValue::from_str("created_at")).unwrap());
     }
     assert_eq!(seen.get(&softkey).map(String::as_str), Some("softkey"));
-    assert_eq!(seen.get("stored-fido2").map(String::as_str), Some("fido2"));
-    assert_eq!(
-        get_str(
-            &mgr.security_properties("stored-fido2").unwrap(),
-            "key_storage"
-        ),
-        "hardware"
-    );
 }
 
 #[wasm_bindgen_test]

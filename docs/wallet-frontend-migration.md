@@ -10,8 +10,8 @@ source (`W-1`…`W-8`).
 - **Softkey migration is running.** `wallet-frontend` depends on
   `@sirosfoundation/wscd-manager-wasm` `^0.15.1` and uses the WASM softkey
   implementation. The next integration step is hardware FIDO2 enrolment and
-  restore, using `registerFido2` / `registerFido2WithState` and
-  `exportFido2State`.
+  restore, using `registerFido2` / `registerFido2WithState(state, stateKey)`
+  and `exportFido2State(stateKey)`.
 - **The extension-state prerequisite landed.** privatedata-spec#1 is merged;
   normative `S.extensions` is present in its published `SPEC.md`. Unknown
   namespaces must still be preserved by every client's merge path.

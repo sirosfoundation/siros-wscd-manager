@@ -32,13 +32,23 @@ struct FakeEnclave {
     assertion: Option<AppAttestAssertion>,
 }
 
+fn public_key() -> SecureEnclavePublicKey {
+    use p256::elliptic_curve::sec1::ToSec1Point as _;
+    let signing = p256::ecdsa::SigningKey::from_slice(&[1u8; 32]).unwrap();
+    let point = p256::PublicKey::from(signing.verifying_key()).to_sec1_point(false);
+    SecureEnclavePublicKey {
+        x: point.x().unwrap().to_vec(),
+        y: point.y().unwrap().to_vec(),
+    }
+}
+
 #[async_trait]
 impl SecureEnclaveCallback for FakeEnclave {
     async fn generate_key(&self, _key_tag: &str) -> Result<SecureEnclavePublicKey> {
-        Ok(SecureEnclavePublicKey {
-            x: vec![1; 32],
-            y: vec![2; 32],
-        })
+        Ok(public_key())
+    }
+    async fn public_key(&self, _key_tag: &str) -> Result<SecureEnclavePublicKey> {
+        Ok(public_key())
     }
     async fn sign(&self, _key_tag: &str, _data: &[u8]) -> Result<Vec<u8>> {
         Ok(vec![0; 64])

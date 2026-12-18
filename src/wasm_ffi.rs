@@ -376,6 +376,7 @@ impl WscdManagerJs {
             .ok_or_else(|| JsError::new("softkey plugin is not a SoftkeyPlugin"))?;
         softkey
             .export_container()
+            .map(|bytes| bytes.to_vec())
             .map_err(|e| JsError::new(&e.to_string()))
     }
 
@@ -493,8 +494,8 @@ impl WscdManagerJs {
     /// (inside the PRF-sealed private-data container, like the softkey
     /// container) and passes it back here after each page load.
     #[wasm_bindgen(js_name = "registerFido2WithState")]
-    pub fn register_fido2_with_state(&self, state: &[u8]) -> Result<(), JsError> {
-        let plugin = Fido2SignPlugin::from_state(Box::new(WasmFido2Transport), state)
+    pub fn register_fido2_with_state(&self, state: &[u8], state_key: &[u8]) -> Result<(), JsError> {
+        let plugin = Fido2SignPlugin::from_state(Box::new(WasmFido2Transport), state, state_key)
             .map_err(|e| JsError::new(&e.to_string()))?;
         // Bindings are recorded at generate time only; a restored plugin's
         // keys would otherwise route to the default (softkey) plugin.
@@ -511,7 +512,7 @@ impl WscdManagerJs {
     /// [`register_fido2_with_state`](Self::register_fido2_with_state).
     /// Errors if [`register_fido2`](Self::register_fido2) has not been called.
     #[wasm_bindgen(js_name = "exportFido2State")]
-    pub fn export_fido2_state(&self) -> Result<Vec<u8>, JsError> {
+    pub fn export_fido2_state(&self, state_key: &[u8]) -> Result<Vec<u8>, JsError> {
         let mgr = self.manager.borrow();
         let plugin = mgr
             .get_plugin_by_id("fido2")
@@ -521,7 +522,7 @@ impl WscdManagerJs {
             .downcast_ref::<Fido2SignPlugin>()
             .ok_or_else(|| JsError::new("fido2 plugin is not a Fido2SignPlugin"))?;
         fido2
-            .export_state()
+            .export_state(state_key)
             .map_err(|e| JsError::new(&e.to_string()))
     }
 

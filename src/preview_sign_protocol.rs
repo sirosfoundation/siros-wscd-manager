@@ -70,6 +70,13 @@ pub struct MakeCredentialResult {
     /// later `signByCredential` request. Distinct from the signing key's
     /// own `key_handle`.
     pub credential_id: Vec<u8>,
+    /// Outer WebAuthn credential public key, retained so every later
+    /// assertion signature can be authenticated before UV/UVM is trusted.
+    pub credential_public_key_cose: Vec<u8>,
+    pub credential_algorithm: i64,
+    /// RP ID to which this outer credential is bound. Native CTAP fills this
+    /// from the request; the browser preserves the page hostname.
+    pub credential_rp_id: String,
     pub generated_key: GeneratedKey,
 }
 
@@ -107,6 +114,17 @@ pub struct SignResult {
     /// [`VERIFIED_FACTOR_EXTENSION_KEY`]) - it is not a real CTAP2/WebAuthn
     /// wire value.
     pub verified_factor: Option<AuthFactor>,
+    /// Standard WebAuthn assertion evidence over
+    /// `authenticatorData || clientDataHash`.
+    pub authenticator_data: Vec<u8>,
+    pub assertion_signature: Vec<u8>,
+    /// Present only for the browser transport. Its type/challenge/origin are
+    /// validated before this value is accepted; native CTAP uses the expected
+    /// clientDataHash directly instead.
+    pub client_data_json: Option<Vec<u8>>,
+    /// Browser RP ID; absent on native CTAP, where the stored request RP is
+    /// used. It must agree with the registration RP before verification.
+    pub rp_id: Option<String>,
 }
 
 /// Key under which [`encode_get_assertion_response`] stashes
@@ -246,22 +264,7 @@ pub fn extract_previewsign_signature(authenticator_data: &[u8]) -> Result<Vec<u8
 /// bytes (`p256::ecdsa::Signature::to_bytes()`'s own format) - this brings
 /// previewSign's output in line with that same contract.
 pub fn der_signature_to_raw(der: &[u8], algorithm: crate::types::Algorithm) -> Result<Vec<u8>> {
-    use crate::types::Algorithm;
-    let invalid =
-        |e: &dyn std::fmt::Display| WscdError::Crypto(format!("invalid DER signature: {e}"));
-    match algorithm {
-        Algorithm::ES256 => p256::ecdsa::Signature::from_der(der)
-            .map(|sig| sig.to_bytes().to_vec())
-            .map_err(|e| invalid(&e)),
-        Algorithm::ES384 => p384::ecdsa::Signature::from_der(der)
-            .map(|sig| sig.to_bytes().to_vec())
-            .map_err(|e| invalid(&e)),
-        Algorithm::EdDSA | Algorithm::Ed25519 | Algorithm::Ed448 | Algorithm::Bls12381G1Schnorr => {
-            Err(WscdError::Crypto(format!(
-                "{algorithm} signatures are not DER-encoded ECDSA"
-            )))
-        }
-    }
+    crate::security::canonicalize_ecdsa_der(der, algorithm)
 }
 
 // ─── Native-transport request building / response parsing ────────────────
@@ -655,13 +658,6 @@ pub fn attestation_object_certification_level(
     CertificationLevel::AttestedDedicatedHardware
 }
 
-/// Backwards-compatible dedicated-hardware predicate for callers that only
-/// need a boolean. Android TEE evidence is deliberately not "dedicated".
-pub fn attestation_object_has_dedicated_hardware_chain(attestation_object: &[u8]) -> bool {
-    attestation_object_certification_level(attestation_object)
-        == crate::types::CertificationLevel::AttestedDedicatedHardware
-}
-
 /// Extract `KeyDescription.attestationSecurityLevel`, the second field of
 /// the Android Key Attestation extension. Parsing the X.509 certificate and
 /// every element of KeyDescription (rather than searching for bytes) keeps
@@ -701,6 +697,15 @@ fn android_key_attestation_security_level(certificate_der: &[u8]) -> Option<u8> 
             Ok(level.value()[0])
         })
         .ok()
+}
+
+/// Whether previewSign attestation has been cryptographically verified as
+/// dedicated hardware. Always `false`: structural `x5c`/KeyMint presence is
+/// evidence for a relying party, not local verification. Local assurance
+/// requires signature/challenge/generated-key verification, an X.509 chain
+/// to deployment trust roots, and AAGUID/model policy (H1).
+pub fn attestation_object_has_dedicated_hardware_chain(_attestation_object: &[u8]) -> bool {
+    false
 }
 
 /// Build the `previewSign.generateKey` CTAP2 extension input:
@@ -1013,19 +1018,14 @@ fn build_unattested_auth_data(signed_extensions: Option<Value>) -> Vec<u8> {
     buf
 }
 
-/// A structurally-valid but otherwise meaningless EC2 COSE key, used to
-/// fill the OUTER credential's `attestedCredentialData` when encoding a
-/// synthetic response - nothing reads this back
-/// ([`parse_make_credential_response`] discards the outer credential's
-/// own public key, since callers only care about the previewSign-
-/// generated key).
+#[cfg(test)]
 fn placeholder_cose_key() -> Vec<u8> {
     encode_value(&Value::Map(vec![
         (int_key(1), int_key(2)),
         (int_key(3), int_key(-7)),
         (int_key(-1), int_key(1)),
-        (int_key(-2), Value::Bytes(vec![0u8; 32])),
-        (int_key(-3), Value::Bytes(vec![0u8; 32])),
+        (int_key(-2), Value::Bytes(vec![1u8; 32])),
+        (int_key(-3), Value::Bytes(vec![2u8; 32])),
     ]))
 }
 
@@ -1072,7 +1072,7 @@ pub fn encode_make_credential_response(result: &MakeCredentialResult) -> Vec<u8>
     let outer_auth_data = build_attested_auth_data(
         &[0u8; 16],
         &result.credential_id,
-        &placeholder_cose_key(),
+        &result.credential_public_key_cose,
         Some(signed_extensions),
     );
     let outer_att_obj = Value::Map(vec![
@@ -1080,6 +1080,7 @@ pub fn encode_make_credential_response(result: &MakeCredentialResult) -> Vec<u8>
         (int_key(2), Value::Bytes(outer_auth_data)),
         (int_key(3), Value::Map(vec![])),
         (int_key(7), Value::Bytes(inner_bytes)),
+        (int_key(8), Value::Text(result.credential_rp_id.clone())),
     ]);
 
     let mut response = vec![0x00u8];
@@ -1110,11 +1111,27 @@ pub fn encode_get_assertion_response(result: &SignResult) -> Vec<u8> {
         ));
     }
     let signed_extensions = Value::Map(extensions);
-    let mut auth_data = build_unattested_auth_data(Some(signed_extensions));
-    if result.user_verified {
-        auth_data[32] |= AUTH_DATA_FLAG_UV;
+    let auth_data = if result.authenticator_data.is_empty() {
+        let mut synthetic = build_unattested_auth_data(Some(signed_extensions));
+        synthetic[32] |= 0x01; // UP
+        if result.user_verified {
+            synthetic[32] |= AUTH_DATA_FLAG_UV;
+        }
+        synthetic
+    } else {
+        result.authenticator_data.clone()
+    };
+    let mut assert_obj = vec![
+        (int_key(2), Value::Bytes(auth_data.clone())),
+        (int_key(3), Value::Bytes(result.assertion_signature.clone())),
+    ];
+    if let Some(client_data_json) = &result.client_data_json {
+        assert_obj.push((int_key(4), Value::Bytes(client_data_json.clone())));
     }
-    let assert_obj = Value::Map(vec![(int_key(2), Value::Bytes(auth_data))]);
+    if let Some(rp_id) = &result.rp_id {
+        assert_obj.push((int_key(5), Value::Text(rp_id.clone())));
+    }
+    let assert_obj = Value::Map(assert_obj);
 
     let mut response = vec![0x00u8];
     response.extend(encode_value(&assert_obj));
@@ -1248,6 +1265,24 @@ fn extract_signed_previewsign_algorithm(auth_data: &[u8]) -> Option<i64> {
         .and_then(|i| i64::try_from(i).ok())
 }
 
+/// Extract the outer credential key from a browser WebAuthn attestation
+/// object (string-keyed `authData`) or its native integer-keyed equivalent.
+pub fn parse_outer_credential(attestation_object: &[u8]) -> Result<(Vec<u8>, Vec<u8>, i64)> {
+    let value: Value = ciborium::de::from_reader(attestation_object)
+        .map_err(|e| WscdError::Crypto(format!("invalid attestation object CBOR: {e}")))?;
+    let map = value
+        .as_map()
+        .ok_or_else(|| WscdError::Crypto("attestation object is not a map".into()))?;
+    let auth_data = get_value_by_text(map, "authData")
+        .and_then(|v| v.as_bytes())
+        .or_else(|| get_bytes_by_int(map, 2))
+        .ok_or_else(|| WscdError::Crypto("missing authData in attestation object".into()))?;
+    let (credential_id, cose, algorithm) = parse_attested_credential_data(auth_data)?;
+    let algorithm = algorithm
+        .ok_or_else(|| WscdError::Crypto("outer WebAuthn credential states no algorithm".into()))?;
+    Ok((credential_id, cose, algorithm))
+}
+
 /// Parse an `authenticatorMakeCredential` response into the real WebAuthn
 /// credential ID plus the previewSign-generated signing key.
 ///
@@ -1271,7 +1306,14 @@ pub fn parse_make_credential_response(response: &[u8]) -> Result<MakeCredentialR
 
     let auth_data = get_bytes_by_int(att_obj_map, 2)
         .ok_or_else(|| WscdError::Crypto("missing authData in attestation object".into()))?;
-    let (credential_id, _, _) = parse_attested_credential_data(auth_data)?;
+    let (credential_id, credential_public_key_cose, credential_algorithm) =
+        parse_attested_credential_data(auth_data)?;
+    let credential_algorithm = credential_algorithm
+        .ok_or_else(|| WscdError::Crypto("outer WebAuthn credential states no algorithm".into()))?;
+    let credential_rp_id = get_value_by_int(att_obj_map, 8)
+        .and_then(|v| v.as_text())
+        .unwrap_or_default()
+        .to_string();
 
     let unsigned_extension_output_att_obj = get_value_by_int(att_obj_map, 6)
         .and_then(|v| v.as_map())
@@ -1336,6 +1378,9 @@ pub fn parse_make_credential_response(response: &[u8]) -> Result<MakeCredentialR
 
     Ok(MakeCredentialResult {
         credential_id,
+        credential_public_key_cose,
+        credential_algorithm,
+        credential_rp_id,
         generated_key: GeneratedKey {
             key_handle,
             public_key_cose,
@@ -1351,20 +1396,154 @@ pub fn parse_get_assertion_response(response: &[u8]) -> Result<SignResult> {
     let body = split_status(response)?;
     let assert_obj: Value = ciborium::de::from_reader(body)
         .map_err(|e| WscdError::Crypto(format!("invalid assertion response CBOR: {e}")))?;
-    let auth_data = get_bytes_by_int(
-        assert_obj
-            .as_map()
-            .ok_or_else(|| WscdError::Crypto("assertion response is not a map".into()))?,
-        2,
-    )
-    .ok_or_else(|| WscdError::Crypto("missing authData in assertion response".into()))?;
+    let map = assert_obj
+        .as_map()
+        .ok_or_else(|| WscdError::Crypto("assertion response is not a map".into()))?;
+    let auth_data = get_bytes_by_int(map, 2)
+        .ok_or_else(|| WscdError::Crypto("missing authData in assertion response".into()))?;
+    let assertion_signature = get_bytes_by_int(map, 3)
+        .ok_or_else(|| WscdError::Crypto("missing outer assertion signature".into()))?;
     Ok(SignResult {
         signature: extract_previewsign_signature(auth_data)?,
         user_verified: auth_data
             .get(32)
             .is_some_and(|flags| flags & AUTH_DATA_FLAG_UV != 0),
-        verified_factor: extract_verified_factor_extension(auth_data),
+        verified_factor: extract_verified_factor_extension(auth_data).or_else(|| {
+            crate::webauthn_uvm::parse_uvm_extension(auth_data)
+                .and_then(|entries| crate::webauthn_uvm::classify_uvm_for_ts12(&entries))
+        }),
+        authenticator_data: auth_data.clone(),
+        assertion_signature: assertion_signature.clone(),
+        client_data_json: get_bytes_by_int(map, 4).cloned(),
+        rp_id: get_value_by_int(map, 5)
+            .and_then(|v| v.as_text())
+            .map(str::to_string),
     })
+}
+
+/// Authenticate the outer WebAuthn assertion before any signature, UV flag,
+/// or UVM-derived factor is trusted. The expected challenge is the fresh
+/// native clientDataHash, or the raw browser challenge carried by the
+/// validated clientDataJSON.
+pub fn verify_assertion(
+    result: &SignResult,
+    credential_public_key_cose: &[u8],
+    credential_algorithm: i64,
+    credential_rp_id: &str,
+    expected_challenge: &[u8],
+) -> Result<()> {
+    use base64ct::Encoding as _;
+    use sha2::Digest as _;
+
+    if result.authenticator_data.len() < 37 {
+        return Err(WscdError::Crypto(
+            "assertion authenticatorData too short".into(),
+        ));
+    }
+    if let Some(rp_id) = &result.rp_id {
+        if rp_id != credential_rp_id {
+            return Err(WscdError::Crypto(
+                "assertion relying-party ID differs from registration".into(),
+            ));
+        }
+    }
+    let expected_rp_hash = sha2::Sha256::digest(credential_rp_id.as_bytes());
+    if result.authenticator_data[..32] != expected_rp_hash[..] {
+        return Err(WscdError::Crypto("assertion RP ID hash mismatch".into()));
+    }
+    let flags = result.authenticator_data[32];
+    if flags & 0x01 == 0 {
+        return Err(WscdError::Crypto("assertion lacks user presence".into()));
+    }
+    if flags & AUTH_DATA_FLAG_UV == 0 || !result.user_verified {
+        return Err(WscdError::AuthRequired);
+    }
+
+    let client_data_hash = if let Some(json) = &result.client_data_json {
+        let client_data: serde_json::Value = serde_json::from_slice(json)
+            .map_err(|e| WscdError::Crypto(format!("invalid clientDataJSON: {e}")))?;
+        if client_data.get("type").and_then(|v| v.as_str()) != Some("webauthn.get") {
+            return Err(WscdError::Crypto(
+                "clientDataJSON type is not webauthn.get".into(),
+            ));
+        }
+        let encoded_challenge = client_data
+            .get("challenge")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| WscdError::Crypto("clientDataJSON has no challenge".into()))?;
+        let actual_challenge = base64ct::Base64UrlUnpadded::decode_vec(encoded_challenge)
+            .map_err(|e| WscdError::Crypto(format!("invalid clientData challenge: {e}")))?;
+        if actual_challenge != expected_challenge {
+            return Err(WscdError::Crypto(
+                "assertion client challenge mismatch".into(),
+            ));
+        }
+        sha2::Sha256::digest(json).to_vec()
+    } else {
+        expected_challenge.to_vec()
+    };
+
+    let mut signed = Vec::with_capacity(result.authenticator_data.len() + client_data_hash.len());
+    signed.extend_from_slice(&result.authenticator_data);
+    signed.extend_from_slice(&client_data_hash);
+    let key = decode_cose_public_key(credential_public_key_cose)?;
+    match (credential_algorithm, key) {
+        (-7, CosePublicKey::Ec2 { crv, x, y }) if crv == "P-256" => {
+            use p256::ecdsa::signature::Verifier as _;
+            let mut sec1 = Vec::with_capacity(65);
+            sec1.push(4);
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            let verifying_key = p256::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                .map_err(|e| WscdError::Crypto(format!("invalid outer P-256 key: {e}")))?;
+            let signature =
+                p256::ecdsa::Signature::from_der(&result.assertion_signature).map_err(|e| {
+                    WscdError::Crypto(format!("invalid outer assertion signature: {e}"))
+                })?;
+            verifying_key.verify(&signed, &signature).map_err(|_| {
+                WscdError::Crypto("outer assertion signature verification failed".into())
+            })?;
+        }
+        (-35, CosePublicKey::Ec2 { crv, x, y }) if crv == "P-384" => {
+            use p384::ecdsa::signature::Verifier as _;
+            let mut sec1 = Vec::with_capacity(97);
+            sec1.push(4);
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            let verifying_key = p384::ecdsa::VerifyingKey::from_sec1_bytes(&sec1)
+                .map_err(|e| WscdError::Crypto(format!("invalid outer P-384 key: {e}")))?;
+            let signature =
+                p384::ecdsa::Signature::from_der(&result.assertion_signature).map_err(|e| {
+                    WscdError::Crypto(format!("invalid outer assertion signature: {e}"))
+                })?;
+            verifying_key.verify(&signed, &signature).map_err(|_| {
+                WscdError::Crypto("outer assertion signature verification failed".into())
+            })?;
+        }
+        (-8, CosePublicKey::Okp { crv, x }) if crv == "Ed25519" => {
+            use ed25519_dalek::Verifier as _;
+            let bytes: [u8; 32] = x
+                .as_slice()
+                .try_into()
+                .map_err(|_| WscdError::Crypto("outer Ed25519 key must be 32 octets".into()))?;
+            let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+                .map_err(|e| WscdError::Crypto(format!("invalid outer Ed25519 key: {e}")))?;
+            let signature = ed25519_dalek::Signature::from_slice(&result.assertion_signature)
+                .map_err(|e| {
+                    WscdError::Crypto(format!("invalid outer assertion signature: {e}"))
+                })?;
+            verifying_key.verify(&signed, &signature).map_err(|_| {
+                WscdError::Crypto("outer assertion signature verification failed".into())
+            })?;
+        }
+        (algorithm, _) => {
+            return Err(WscdError::Unsupported {
+                plugin: "fido2".into(),
+                op: format!("verify outer assertion algorithm {algorithm}"),
+            })
+        }
+    }
+    Ok(())
 }
 
 /// Read back [`SignResult::verified_factor`] from the synthetic extension
@@ -1443,7 +1622,16 @@ pub async fn make_credential(
             .map(|(p, proto)| (p.as_slice(), *proto)),
     );
     let response = transport.ctap2_send_command(&command).await?;
-    parse_make_credential_response(&response)
+    let mut result = parse_make_credential_response(&response)?;
+    if result.credential_rp_id.is_empty() {
+        result.credential_rp_id = rp_id.to_string();
+    }
+    if result.credential_rp_id != rp_id && !transport.performs_user_verification() {
+        return Err(WscdError::Crypto(
+            "makeCredential response changed the relying-party ID".into(),
+        ));
+    }
+    Ok(result)
 }
 
 /// Perform a full `signByCredential` ceremony over the given transport.
@@ -1805,8 +1993,12 @@ mod tests {
         );
         let expected_r =
             hex_decode("5beb9ada92bb062a5980339f7984d1036c45201758414546c52b213f2d811bb8");
-        let expected_s =
-            hex_decode("ef598e4f6d3d99a42c6a798a6ff8686ee4d50230cdfdca9ced56cdaf287cb8e5");
+        let expected_s = p256::ecdsa::Signature::from_der(&der)
+            .unwrap()
+            .normalize_s()
+            .to_bytes()
+            .to_vec()[32..]
+            .to_vec();
         assert_eq!(&raw[..32], expected_r.as_slice());
         assert_eq!(&raw[32..], expected_s.as_slice());
     }
@@ -1832,7 +2024,7 @@ mod tests {
             let sig: p384::ecdsa::Signature = key.sign(&[i]);
             let raw = der_signature_to_raw(sig.to_der().as_bytes(), Algorithm::ES384).unwrap();
             assert_eq!(raw.len(), 96);
-            assert_eq!(raw, sig.to_bytes().to_vec());
+            assert_eq!(raw, sig.normalize_s().to_bytes().to_vec());
         }
 
         // A non-ECDSA algorithm has no DER form to convert.
@@ -2269,7 +2461,10 @@ mod tests {
         auth_data.extend_from_slice(&[0, 0, 0, 1]);
         ciborium::ser::into_writer(&signed_extensions, &mut auth_data).unwrap();
 
-        let assert_obj = Value::Map(vec![(int_key(2), Value::Bytes(auth_data))]);
+        let assert_obj = Value::Map(vec![
+            (int_key(2), Value::Bytes(auth_data)),
+            (int_key(3), Value::Bytes(vec![7u8; 64])),
+        ]);
         let mut response = vec![0x00u8];
         ciborium::ser::into_writer(&assert_obj, &mut response).unwrap();
 
@@ -2369,7 +2564,7 @@ mod tests {
     }
 
     #[test]
-    fn packed_format_with_genuine_x5c_is_a_dedicated_hardware_chain() {
+    fn packed_format_with_arbitrary_x5c_bytes_is_not_a_dedicated_hardware_chain() {
         let att_stmt = vec![
             (Value::Text("alg".into()), Value::Integer((-7).into())),
             (Value::Text("sig".into()), Value::Bytes(vec![0xcc; 8])),
@@ -2380,7 +2575,7 @@ mod tests {
         ];
         let bytes = encode_attestation_object("packed", att_stmt);
 
-        assert!(attestation_object_has_dedicated_hardware_chain(&bytes));
+        assert!(!attestation_object_has_dedicated_hardware_chain(&bytes));
     }
 
     #[test]
@@ -2671,6 +2866,9 @@ mod wasm_transport_shape_tests {
         };
         let result = MakeCredentialResult {
             credential_id: b"webauthn-credential-id".to_vec(),
+            credential_public_key_cose: cose_key.clone(),
+            credential_algorithm: -7,
+            credential_rp_id: "example.test".to_string(),
             generated_key: GeneratedKey {
                 key_handle: b"previewsign-key-handle".to_vec(),
                 public_key_cose: cose_key.clone(),
@@ -2744,6 +2942,9 @@ mod wasm_transport_shape_tests {
 
         let result = MakeCredentialResult {
             credential_id: b"webauthn-credential-id-2".to_vec(),
+            credential_public_key_cose: public_key_cose.clone(),
+            credential_algorithm: -7,
+            credential_rp_id: "example.test".to_string(),
             generated_key: GeneratedKey {
                 key_handle,
                 public_key_cose,
@@ -2755,12 +2956,15 @@ mod wasm_transport_shape_tests {
         let parsed = parse_make_credential_response(&encode_make_credential_response(&result))
             .expect("this crate must be able to parse what it encodes");
 
+        assert_eq!(
+            parsed.generated_key.attestation_object, result.generated_key.attestation_object,
+            "attestation bytes survive for a later relying-party check"
+        );
         assert!(
-            attestation_object_has_dedicated_hardware_chain(
+            !attestation_object_has_dedicated_hardware_chain(
                 &parsed.generated_key.attestation_object
             ),
-            "the real x5c chain must survive the browser transport's encode/parse round trip, \
-             not be replaced by a synthetic \"none\" object"
+            "H1: even a preserved x5c shape earns no local assurance"
         );
     }
 
@@ -2773,6 +2977,10 @@ mod wasm_transport_shape_tests {
                     signature: signature.clone(),
                     user_verified,
                     verified_factor: None,
+                    authenticator_data: vec![],
+                    assertion_signature: vec![1, 2, 3],
+                    client_data_json: None,
+                    rp_id: None,
                 }))
                 .unwrap();
             assert_eq!(parsed.signature, signature);
@@ -2794,6 +3002,10 @@ mod wasm_transport_shape_tests {
             signature: vec![1, 2, 3],
             user_verified: true,
             verified_factor: Some(factor.clone()),
+            authenticator_data: vec![],
+            assertion_signature: vec![1, 2, 3],
+            client_data_json: None,
+            rp_id: None,
         });
         let parsed = parse_get_assertion_response(&encoded).unwrap();
         assert_eq!(parsed.verified_factor, Some(factor));

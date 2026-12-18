@@ -581,6 +581,11 @@ pub struct FfiWscdConfig {
     /// 2026-11-15). Empty/unset: the historic volatile softkey
     /// (hosts that own durability themselves through export/import).
     pub softkey_keys_file: String,
+    /// Explicit development/test opt-in for the legacy plaintext file above.
+    /// Also requires the non-default `dev-plaintext-softkey-file` build feature.
+    /// Production persistence is `export_softkey_container` followed by the
+    /// caller's privatedata-spec/JWE wrapping with PRF-derived keys.
+    pub allow_plaintext_softkey_file: bool,
 }
 
 // ─── R2PS FFI types (feature-gated) ──────────────────────────────────────────
@@ -1031,6 +1036,7 @@ impl From<crate::preview_sign_protocol::CosePublicKey> for FfiPublicKey {
 #[uniffi::export(callback_interface)]
 pub trait FfiSecureEnclaveCallback: Send + Sync {
     fn generate_key(&self, key_tag: String) -> Result<FfiSecureEnclavePublicKey, FfiWscdError>;
+    fn public_key(&self, key_tag: String) -> Result<FfiSecureEnclavePublicKey, FfiWscdError>;
     fn sign(&self, key_tag: String, data: Vec<u8>) -> Result<Vec<u8>, FfiWscdError>;
     fn delete_key(&self, key_tag: String) -> Result<(), FfiWscdError>;
 
@@ -1343,6 +1349,13 @@ impl cb::SecureEnclaveCallback for SecureEnclaveCallbackBridge {
             .map_err(secure_enclave_callback_error)
     }
 
+    async fn public_key(&self, key_tag: &str) -> crate::error::Result<cb::SecureEnclavePublicKey> {
+        self.inner
+            .public_key(key_tag.to_string())
+            .map(|k| cb::SecureEnclavePublicKey { x: k.x, y: k.y })
+            .map_err(secure_enclave_callback_error)
+    }
+
     async fn sign(&self, key_tag: &str, data: &[u8]) -> crate::error::Result<Vec<u8>> {
         self.inner
             .sign(key_tag.to_string(), data.to_vec())
@@ -1386,10 +1399,38 @@ impl r2ps_client::Transport for FfiTransportBridge {
 
 // ─── FfiWscdManager (UniFFI object) ─────────────────────────────────────────
 
+thread_local! {
+    /// Depth of manager operations on this OS thread. UniFFI foreign
+    /// callbacks are synchronous, so this distinguishes same-thread re-entry
+    /// from independent callers that should wait for the transport lock.
+    static FFI_OPERATION_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct FfiOperationPermit<'a> {
+    _guard: tokio::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> FfiOperationPermit<'a> {
+    fn new(guard: tokio::sync::MutexGuard<'a, ()>) -> Self {
+        FFI_OPERATION_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self { _guard: guard }
+    }
+}
+
+impl Drop for FfiOperationPermit<'_> {
+    fn drop(&mut self) {
+        FFI_OPERATION_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct FfiWscdManager {
     inner: Mutex<InternalManager>,
-    rt: tokio::runtime::Runtime,
+    /// Serializes plugin/transport operations, not foreign manager access.
+    /// Callbacks re-entering an operation get an explicit error rather than
+    /// deadlocking the non-reentrant manager mutex.
+    operation_lock: tokio::sync::Mutex<()>,
+    rt: &'static tokio::runtime::Runtime,
 }
 
 impl FfiWscdManager {
@@ -1408,12 +1449,45 @@ impl FfiWscdManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Clone the Arc-plugin manager while holding the plain mutex only for
+    /// the snapshot. All plugin and host callbacks run after that lock is
+    /// released. `try_lock` makes re-entrant operations fail explicitly.
+    fn start_operation(&self) -> Result<(FfiOperationPermit<'_>, InternalManager), FfiWscdError> {
+        let reentrant = FFI_OPERATION_DEPTH.with(|depth| depth.get() != 0);
+        if reentrant {
+            return Err(FfiWscdError::Callback {
+                msg: "re-entrant manager operation refused".to_string(),
+            });
+        }
+        // Independent callers wait here for the actual plugin/transport
+        // critical section; the plain manager mutex is not held while waiting.
+        let operation = FfiOperationPermit::new(self.rt.block_on(self.operation_lock.lock()));
+        let snapshot = self.lock_inner().clone();
+        Ok((operation, snapshot))
+    }
+
+    fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, FfiWscdError> {
+        static RUNTIME: std::sync::OnceLock<std::result::Result<tokio::runtime::Runtime, String>> =
+            std::sync::OnceLock::new();
+        match RUNTIME.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(runtime) => Ok(runtime),
+            Err(error) => Err(FfiWscdError::Plugin {
+                msg: format!("failed to create shared Tokio runtime: {error}"),
+            }),
+        }
+    }
 }
 
 #[uniffi::export]
 impl FfiWscdManager {
     #[uniffi::constructor]
-    pub fn new(config: FfiWscdConfig) -> Self {
+    pub fn new(config: FfiWscdConfig) -> Result<Self, FfiWscdError> {
         let internal_config = InternalConfig {
             default_plugin: config.default_plugin,
             // The softkey plugin's OWN durable backing, set through the FFI
@@ -1424,24 +1498,25 @@ impl FfiWscdManager {
             } else {
                 std::collections::HashMap::from([(
                     "softkey".to_string(),
-                    serde_json::json!({ "keys_file": config.softkey_keys_file }),
+                    serde_json::json!({
+                        "keys_file": config.softkey_keys_file,
+                        "allow_plaintext": config.allow_plaintext_softkey_file
+                    }),
                 )])
             },
             ..InternalConfig::default()
         };
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("failed to create tokio runtime");
-        FfiWscdManager {
+        let rt = Self::shared_runtime()?;
+        Ok(FfiWscdManager {
             inner: Mutex::new(InternalManager::new(internal_config)),
+            operation_lock: tokio::sync::Mutex::new(()),
             rt,
-        }
+        })
     }
 
     /// Register the built-in softkey plugin.
     pub fn register_softkey_plugin(&self) -> Result<(), FfiWscdError> {
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         // The plugin's OWN durable backing is configured, not the host's
         // concern: `plugins.softkey.keys_file` (a path) makes every
         // generated key durable BEFORE `generate_key` returns - the
@@ -1456,12 +1531,30 @@ impl FfiWscdManager {
             .and_then(|v| v.as_str())
             .map(std::path::PathBuf::from)
         {
-            Some(keys_file) => {
-                SoftkeyPlugin::with_keys_file(keys_file).map_err(FfiWscdError::from)?
+            Some(_keys_file) => {
+                let allowed = mgr
+                    .config()
+                    .plugins
+                    .get("softkey")
+                    .and_then(|section| section.get("allow_plaintext"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !allowed {
+                    return Err(FfiWscdError::Plugin {
+                        msg: "plaintext softkey file backing is disabled in production; use export_softkey_container and wrap it with the caller's privatedata/JWE layer".to_string(),
+                    });
+                }
+                #[cfg(not(feature = "dev-plaintext-softkey-file"))]
+                return Err(FfiWscdError::Plugin {
+                    msg: "plaintext softkey file backing requires the non-production dev-plaintext-softkey-file build feature".to_string(),
+                });
+                #[cfg(feature = "dev-plaintext-softkey-file")]
+                SoftkeyPlugin::with_keys_file(_keys_file).map_err(FfiWscdError::from)?
             }
             None => SoftkeyPlugin::new(),
         };
         mgr.register_plugin(Arc::new(plugin));
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
@@ -1474,10 +1567,11 @@ impl FfiWscdManager {
     ) -> Result<FfiGeneratedKey, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         let result =
             self.rt
                 .block_on(mgr.generate_key(algorithm.into(), &auth_bridge, &progress_bridge))?;
+        *self.lock_inner() = mgr;
         Ok(result.into())
     }
 
@@ -1491,7 +1585,7 @@ impl FfiWscdManager {
     /// this narrows candidates, it does not replace each algorithm's own
     /// `Unsupported` refusal.
     pub fn supported_key_forms(&self, plugin_id: String) -> Result<Vec<FfiKeyForm>, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         Ok(mgr
             .supported_key_forms(&plugin_id)?
             .into_iter()
@@ -1532,13 +1626,14 @@ impl FfiWscdManager {
     ) -> Result<FfiGeneratedKey, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         let result = self.rt.block_on(mgr.generate_key_with_plugin(
             &plugin_id,
             algorithm.into(),
             &auth_bridge,
             &progress_bridge,
         ))?;
+        *self.lock_inner() = mgr;
         Ok(result.into())
     }
 
@@ -1564,7 +1659,7 @@ impl FfiWscdManager {
     ) -> Result<FfiGeneratedKey, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         let result = self.rt.block_on(mgr.generate_key_for_level(
             required_level.into(),
             &candidate_plugin_ids,
@@ -1572,6 +1667,7 @@ impl FfiWscdManager {
             &auth_bridge,
             &progress_bridge,
         ))?;
+        *self.lock_inner() = mgr;
         Ok(result.into())
     }
 
@@ -1586,7 +1682,7 @@ impl FfiWscdManager {
     ) -> Result<FfiSignature, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let key_id = InternalKeyId(kid);
         let result = self.rt.block_on(mgr.sign(
             &key_id,
@@ -1613,7 +1709,7 @@ impl FfiWscdManager {
         let options: fct::SignOptions = options.try_into()?;
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let key_id = InternalKeyId(kid);
         let outcome = self.rt.block_on(mgr.sign_with_factors(
             &key_id,
@@ -1635,13 +1731,13 @@ impl FfiWscdManager {
         &self,
         kid: String,
     ) -> Result<FfiFactorCapability, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         Ok(mgr.authentication_capability(&InternalKeyId(kid))?.into())
     }
 
     /// List all keys across all registered plugins.
     pub fn list_keys(&self) -> Result<Vec<FfiKeyInfo>, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let keys = self.rt.block_on(mgr.list_keys())?;
         Ok(keys.into_iter().map(|k| k.into()).collect())
     }
@@ -1655,7 +1751,7 @@ impl FfiWscdManager {
         &self,
         kid: String,
     ) -> Result<Option<FfiAttestationChain>, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let key_id = InternalKeyId(kid);
         let result = self.rt.block_on(mgr.attestation_chain(&key_id))?;
         Ok(result.map(|a| a.into()))
@@ -1663,9 +1759,10 @@ impl FfiWscdManager {
 
     /// Delete a key.
     pub fn delete_key(&self, kid: String) -> Result<(), FfiWscdError> {
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         let key_id = InternalKeyId(kid);
         self.rt.block_on(mgr.delete_key(&key_id))?;
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
@@ -1680,11 +1777,12 @@ impl FfiWscdManager {
         auth: Box<dyn FfiAuthCallback>,
     ) -> Result<FfiMigrationResult, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         let key_id = InternalKeyId(kid);
         let result = self
             .rt
             .block_on(mgr.migrate_key(&key_id, &target_plugin_id, &auth_bridge))?;
+        *self.lock_inner() = mgr;
         Ok(result.into())
     }
 
@@ -1693,7 +1791,7 @@ impl FfiWscdManager {
     /// Exports the actual StoredKey data (including private material)
     /// so it can round-trip through import_softkey_container.
     pub fn export_softkey_container(&self) -> Result<Vec<u8>, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         // Get the softkey plugin and use its native export
         let plugin = mgr
             .get_plugin_by_id("softkey")
@@ -1706,6 +1804,7 @@ impl FfiWscdManager {
             })?;
         softkey
             .export_container()
+            .map(|bytes| bytes.to_vec())
             .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })
     }
 
@@ -1713,8 +1812,9 @@ impl FfiWscdManager {
     pub fn import_softkey_container(&self, container: Vec<u8>) -> Result<(), FfiWscdError> {
         let plugin = SoftkeyPlugin::from_container(&container)
             .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })?;
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
@@ -1723,7 +1823,7 @@ impl FfiWscdManager {
     /// Returns key storage type, user authentication methods, certification level,
     /// and AMR values from the last signing operation.
     pub fn security_properties(&self, kid: String) -> Result<FfiSecurityProperties, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let key_id = InternalKeyId(kid);
         let props = mgr.security_properties(&key_id)?;
         Ok(props.into())
@@ -1737,7 +1837,7 @@ impl FfiWscdManager {
     /// than `generate_key` (e.g. `register_lifecycle`/`activate_lifecycle`),
     /// or in a host process that didn't cache it itself.
     pub fn export_public_key(&self, kid: String) -> Result<String, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let key_id = InternalKeyId(kid);
         let jwk = self.rt.block_on(mgr.export_public_key(&key_id))?;
         Ok(jwk.to_string())
@@ -1749,7 +1849,7 @@ impl FfiWscdManager {
         plugin_id: String,
         context_id: String,
     ) -> Result<FfiLifecycleStatus, FfiWscdError> {
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let status = self
             .rt
             .block_on(mgr.lifecycle_status(&plugin_id, &context_id))?;
@@ -1765,7 +1865,7 @@ impl FfiWscdManager {
     ) -> Result<FfiRegistrationOutcome, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let internal_request: InternalRegisterLifecycleRequest = request.into();
         let outcome = self.rt.block_on(mgr.register_lifecycle(
             &internal_request,
@@ -1784,7 +1884,7 @@ impl FfiWscdManager {
     ) -> Result<FfiActivationOutcome, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let internal_request: InternalActivateLifecycleRequest = request.into();
         let outcome = self.rt.block_on(mgr.activate_lifecycle(
             &internal_request,
@@ -1803,7 +1903,7 @@ impl FfiWscdManager {
     ) -> Result<FfiRotationOutcome, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let internal_request: InternalRotateLifecycleRequest = request.into();
         let outcome = self.rt.block_on(mgr.rotate_lifecycle(
             &internal_request,
@@ -1822,7 +1922,7 @@ impl FfiWscdManager {
     ) -> Result<FfiDestructionOutcome, FfiWscdError> {
         let auth_bridge = AuthCallbackBridge(Arc::from(auth));
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let internal_request: InternalDestroyLifecycleRequest = request.into();
         let outcome = self.rt.block_on(mgr.destroy_lifecycle(
             &internal_request,
@@ -1893,8 +1993,9 @@ impl FfiWscdManager {
                 }
             })?;
 
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
+        *self.lock_inner() = mgr;
         Ok(())
     }
 }
@@ -1917,8 +2018,9 @@ impl FfiWscdManager {
             inner: Arc::from(transport),
         };
         let plugin = crate::plugins::fido2_sign::Fido2SignPlugin::new(Box::new(bridge));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
@@ -1937,7 +2039,7 @@ impl FfiWscdManager {
         // and sign do: the transport is one single-channel device and
         // neither the plugin nor the bridge serialises I/O, so overlapping
         // calls would interleave commands and get "busy" errors.
-        let mgr = self.lock_inner();
+        let (_operation, mgr) = self.start_operation()?;
         let plugin = mgr.get_plugin_by_id(&plugin_id)?;
         let fido2 = plugin
             .as_any()
@@ -1959,28 +2061,33 @@ impl FfiWscdManager {
         &self,
         transport: Box<dyn FfiCtap2Transport>,
         state: Vec<u8>,
+        state_key: Vec<u8>,
     ) -> Result<(), FfiWscdError> {
         let bridge = Ctap2TransportBridge {
             inner: Arc::from(transport),
         };
-        let plugin =
-            crate::plugins::fido2_sign::Fido2SignPlugin::from_state(Box::new(bridge), &state)
-                .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })?;
+        let plugin = crate::plugins::fido2_sign::Fido2SignPlugin::from_state(
+            Box::new(bridge),
+            &state,
+            &state_key,
+        )
+        .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })?;
         // Bindings are recorded at generate time only; a restored plugin's
         // keys would otherwise route to the default plugin and fail.
         let kids = plugin.key_ids();
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
         mgr.bind_keys("fido2", kids)
             .map_err(|e| FfiWscdError::Plugin { msg: e.to_string() })?;
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
     /// Export the FIDO2 plugin's key state (credential handles + public
     /// keys) for the host app to persist and later restore via
     /// [`register_fido2_plugin_with_state`].
-    pub fn export_fido2_state(&self) -> Result<Vec<u8>, FfiWscdError> {
-        let mgr = self.lock_inner();
+    pub fn export_fido2_state(&self, state_key: Vec<u8>) -> Result<Vec<u8>, FfiWscdError> {
+        let (_operation, mgr) = self.start_operation()?;
         let plugin = mgr
             .get_plugin_by_id("fido2")
             .map_err(|e| FfiWscdError::NoPlugin { msg: e.to_string() })?;
@@ -1991,7 +2098,7 @@ impl FfiWscdManager {
                 msg: "fido2 plugin is not a Fido2SignPlugin".to_string(),
             })?;
         fido2
-            .export_state()
+            .export_state(&state_key)
             .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })
     }
 }
@@ -2018,8 +2125,9 @@ impl FfiWscdManager {
             inner: Arc::from(callback),
         };
         let plugin = crate::plugins::android_keystore::AndroidKeystorePlugin::new(Box::new(bridge));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
@@ -2034,27 +2142,37 @@ impl FfiWscdManager {
         &self,
         callback: Box<dyn FfiAndroidKeystoreCallback>,
         state: Vec<u8>,
+        state_key: Vec<u8>,
     ) -> Result<(), FfiWscdError> {
         let bridge = AndroidKeystoreCallbackBridge {
             inner: Arc::from(callback),
         };
-        let plugin = crate::plugins::android_keystore::AndroidKeystorePlugin::from_state(
-            Box::new(bridge),
-            &state,
-        )
-        .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })?;
+        let plugin = self
+            .rt
+            .block_on(
+                crate::plugins::android_keystore::AndroidKeystorePlugin::from_state(
+                    Box::new(bridge),
+                    &state,
+                    &state_key,
+                ),
+            )
+            .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })?;
         let kids = plugin.key_ids();
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
         mgr.bind_keys(crate::plugins::android_keystore::PLUGIN_ID, kids)
             .map_err(|e| FfiWscdError::Plugin { msg: e.to_string() })?;
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
     /// Export the Android Keystore plugin's key state for the host app to
     /// persist and later restore via [`register_android_keystore_plugin_with_state`].
-    pub fn export_android_keystore_state(&self) -> Result<Vec<u8>, FfiWscdError> {
-        let mgr = self.lock_inner();
+    pub fn export_android_keystore_state(
+        &self,
+        state_key: Vec<u8>,
+    ) -> Result<Vec<u8>, FfiWscdError> {
+        let (_operation, mgr) = self.start_operation()?;
         let plugin = mgr
             .get_plugin_by_id(crate::plugins::android_keystore::PLUGIN_ID)
             .map_err(|e| FfiWscdError::NoPlugin { msg: e.to_string() })?;
@@ -2065,7 +2183,7 @@ impl FfiWscdManager {
                 msg: "android-keystore plugin is not an AndroidKeystorePlugin".to_string(),
             })?;
         android_keystore
-            .export_state()
+            .export_state(&state_key)
             .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })
     }
 
@@ -2089,7 +2207,7 @@ impl FfiWscdManager {
         progress: Box<dyn FfiProgressCallback>,
     ) -> Result<FfiGeneratedKey, FfiWscdError> {
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         let plugin = mgr
             .get_plugin_by_id(crate::plugins::android_keystore::PLUGIN_ID)
             .map_err(|e| FfiWscdError::NoPlugin { msg: e.to_string() })?;
@@ -2117,6 +2235,7 @@ impl FfiWscdManager {
             [result.kid.clone()],
         )
         .map_err(|e| FfiWscdError::Plugin { msg: e.to_string() })?;
+        *self.lock_inner() = mgr;
         Ok(result.into())
     }
 }
@@ -2142,8 +2261,9 @@ impl FfiWscdManager {
         };
         let plugin =
             crate::plugins::apple_secure_enclave::AppleSecureEnclavePlugin::new(Box::new(bridge));
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
@@ -2159,32 +2279,41 @@ impl FfiWscdManager {
         &self,
         callback: Box<dyn FfiSecureEnclaveCallback>,
         state: Vec<u8>,
+        state_key: Vec<u8>,
     ) -> Result<(), FfiWscdError> {
         let bridge = SecureEnclaveCallbackBridge {
             inner: Arc::from(callback),
         };
-        let plugin =
-            crate::plugins::apple_secure_enclave::AppleSecureEnclavePlugin::from_container(
-                Box::new(bridge),
-                &state,
+        let plugin = self
+            .rt
+            .block_on(
+                crate::plugins::apple_secure_enclave::AppleSecureEnclavePlugin::from_container(
+                    Box::new(bridge),
+                    &state,
+                    &state_key,
+                ),
             )
             .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })?;
         // Bindings are recorded at generate time only; a restored plugin's
         // keys would otherwise route to the default plugin and fail - same
         // reasoning as `register_fido2_plugin_with_state`.
         let kids = plugin.key_ids();
-        let mut mgr = self.lock_inner();
+        let (_operation, mut mgr) = self.start_operation()?;
         mgr.register_plugin(Arc::new(plugin));
         mgr.bind_keys("apple-se", kids)
             .map_err(|e| FfiWscdError::Plugin { msg: e.to_string() })?;
+        *self.lock_inner() = mgr;
         Ok(())
     }
 
     /// Export the Apple Secure Enclave plugin's key state (Keychain tags +
     /// public keys) for the host app to persist and later restore via
     /// [`register_apple_secure_enclave_plugin_with_state`].
-    pub fn export_apple_secure_enclave_state(&self) -> Result<Vec<u8>, FfiWscdError> {
-        let mgr = self.lock_inner();
+    pub fn export_apple_secure_enclave_state(
+        &self,
+        state_key: Vec<u8>,
+    ) -> Result<Vec<u8>, FfiWscdError> {
+        let (_operation, mgr) = self.start_operation()?;
         let plugin = mgr
             .get_plugin_by_id("apple-se")
             .map_err(|e| FfiWscdError::NoPlugin { msg: e.to_string() })?;
@@ -2195,7 +2324,7 @@ impl FfiWscdManager {
                 msg: "apple-se plugin is not an AppleSecureEnclavePlugin".to_string(),
             })?;
         apple_se
-            .export_container()
+            .export_container(&state_key)
             .map_err(|e| FfiWscdError::Serialization { msg: e.to_string() })
     }
 }
@@ -2278,7 +2407,9 @@ mod poison_recovery_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
 
         let poison_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = manager.lock_inner();
@@ -2364,7 +2495,9 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         manager.register_softkey_plugin().unwrap();
 
         let (auth, progress) = callbacks();
@@ -2421,7 +2554,9 @@ mod ffi_boundary_tests {
         let restored = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         restored
             .import_softkey_container(manager.export_softkey_container().unwrap())
             .unwrap();
@@ -2442,7 +2577,9 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         manager.register_softkey_plugin().unwrap();
 
         let (auth, progress) = callbacks();
@@ -2493,7 +2630,9 @@ mod ffi_boundary_tests {
         let restored = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         restored
             .import_softkey_container(manager.export_softkey_container().unwrap())
             .unwrap();
@@ -2517,7 +2656,9 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         manager.register_softkey_plugin().unwrap();
 
         assert_eq!(
@@ -2713,7 +2854,9 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         manager.register_softkey_plugin().unwrap();
 
         let (auth, progress) = callbacks();
@@ -2763,7 +2906,9 @@ mod ffi_boundary_tests {
         let restored = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         restored.import_softkey_container(container).unwrap();
         let (auth, progress) = callbacks();
         let restored_signature = restored
@@ -2818,7 +2963,9 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         manager.register_softkey_plugin().unwrap();
         let (auth, progress) = callbacks();
         let generated = manager
@@ -2904,13 +3051,15 @@ mod ffi_boundary_tests {
         let manager = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".to_string(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         assert!(matches!(
             manager.export_softkey_container(),
             Err(FfiWscdError::NoPlugin { .. })
         ));
         assert!(matches!(
-            manager.export_fido2_state(),
+            manager.export_fido2_state(vec![7u8; 32]),
             Err(FfiWscdError::NoPlugin { .. })
         ));
         // Garbage in must not become an empty-but-valid key store.
@@ -2971,6 +3120,23 @@ mod apple_se_ffi_tests {
             let y = point.y().expect("uncompressed point has a y").to_vec();
             self.keys.lock().unwrap().insert(key_tag, sk);
             Ok(FfiSecureEnclavePublicKey { x, y })
+        }
+
+        fn public_key(&self, key_tag: String) -> Result<FfiSecureEnclavePublicKey, FfiWscdError> {
+            if let Some(e) = self.fail_with.lock().unwrap().clone() {
+                return Err(e);
+            }
+            let keys = self.keys.lock().unwrap();
+            let sk = keys
+                .get(&key_tag)
+                .ok_or_else(|| FfiWscdError::KeyNotFound {
+                    msg: key_tag.clone(),
+                })?;
+            let point = p256::PublicKey::from(sk.verifying_key()).to_sec1_point(false);
+            Ok(FfiSecureEnclavePublicKey {
+                x: point.x().unwrap().to_vec(),
+                y: point.y().unwrap().to_vec(),
+            })
         }
 
         fn sign(&self, key_tag: String, data: Vec<u8>) -> Result<Vec<u8>, FfiWscdError> {
@@ -3085,7 +3251,9 @@ mod apple_se_ffi_tests {
         FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "apple-se".into(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         })
+        .unwrap()
     }
 
     fn callbacks() -> (Box<dyn FfiAuthCallback>, Box<dyn FfiProgressCallback>) {
@@ -3236,7 +3404,9 @@ mod apple_se_ffi_tests {
         let m1 = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "apple-se".into(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         m1.register_apple_secure_enclave_plugin(Box::new(host.clone()))
             .unwrap();
 
@@ -3244,7 +3414,7 @@ mod apple_se_ffi_tests {
         let key = m1
             .generate_key(FfiAlgorithm::ES256, auth, progress)
             .unwrap();
-        let exported = m1.export_apple_secure_enclave_state().unwrap();
+        let exported = m1.export_apple_secure_enclave_state(vec![7u8; 32]).unwrap();
 
         // A fresh manager - simulating a process restart - with a DIFFERENT
         // default plugin. The SAME `host` is reused: a real Keychain
@@ -3253,9 +3423,11 @@ mod apple_se_ffi_tests {
         let m2 = FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".into(),
             softkey_keys_file: String::new(),
-        });
+            allow_plaintext_softkey_file: false,
+        })
+        .unwrap();
         m2.register_softkey_plugin().unwrap();
-        m2.register_apple_secure_enclave_plugin_with_state(Box::new(host), exported)
+        m2.register_apple_secure_enclave_plugin_with_state(Box::new(host), exported, vec![7u8; 32])
             .unwrap();
 
         let (auth, progress) = callbacks();
@@ -3361,7 +3533,9 @@ mod describe_authenticator_tests {
         FfiWscdManager::new(FfiWscdConfig {
             default_plugin: "softkey".into(),
             softkey_keys_file: String::new(),
+            allow_plaintext_softkey_file: false,
         })
+        .unwrap()
     }
 
     #[test]
@@ -3597,5 +3771,80 @@ mod describe_authenticator_tests {
                 panic!("a real host cancellation must propagate as an error, not a generated key")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reentrancy_tests {
+    use super::*;
+
+    struct NoAuth;
+    impl FfiAuthCallback for NoAuth {
+        fn request_pin(&self, _plugin_id: String) -> Result<Vec<u8>, FfiWscdError> {
+            unreachable!("softkey does not authenticate")
+        }
+        fn request_new_pin(
+            &self,
+            _plugin_id: String,
+            _min_length: u32,
+        ) -> Result<Vec<u8>, FfiWscdError> {
+            unreachable!("softkey does not authenticate")
+        }
+        fn request_webauthn_assertion(
+            &self,
+            _plugin_id: String,
+            _challenge: Vec<u8>,
+            _rp_id: String,
+            _allowed_credentials: Vec<Vec<u8>>,
+        ) -> Result<Vec<u8>, FfiWscdError> {
+            unreachable!("softkey does not authenticate")
+        }
+    }
+
+    struct ReentrantProgress {
+        manager: Arc<FfiWscdManager>,
+        observed_error: Mutex<Option<String>>,
+    }
+
+    impl FfiProgressCallback for ReentrantProgress {
+        fn on_progress(&self, _progress: FfiOperationProgress) {
+            let result = self.manager.list_keys();
+            *self.observed_error.lock().unwrap() = result.err().map(|e| e.to_string());
+        }
+    }
+
+    impl FfiProgressCallback for Arc<ReentrantProgress> {
+        fn on_progress(&self, progress: FfiOperationProgress) {
+            (**self).on_progress(progress);
+        }
+    }
+
+    /// L2: a foreign progress callback re-entering the same manager receives
+    /// an explicit non-reentrancy error; it never waits on the manager mutex
+    /// held by the operation that invoked it.
+    #[test]
+    fn callback_reentry_returns_an_error_instead_of_deadlocking() {
+        let manager = Arc::new(
+            FfiWscdManager::new(FfiWscdConfig {
+                default_plugin: "softkey".into(),
+                softkey_keys_file: String::new(),
+                allow_plaintext_softkey_file: false,
+            })
+            .unwrap(),
+        );
+        manager.register_softkey_plugin().unwrap();
+        let progress = Arc::new(ReentrantProgress {
+            manager: manager.clone(),
+            observed_error: Mutex::new(None),
+        });
+        manager
+            .generate_key(
+                FfiAlgorithm::ES256,
+                Box::new(NoAuth),
+                Box::new(progress.clone()),
+            )
+            .unwrap();
+        let error = progress.observed_error.lock().unwrap().clone().unwrap();
+        assert!(error.contains("re-entrant"), "unexpected error: {error}");
     }
 }
