@@ -14,7 +14,7 @@ use crate::preview_sign_protocol::{self, GenerateKeyInput, SignInput, ARKG_P256_
 use crate::traits::WscdPlugin;
 use crate::types::{
     ActivateLifecycleRequest, ActivationOutcome, Algorithm, AttestationChain, AttestationFormat,
-    AuthMethod, CertificationLevel, DestroyLifecycleRequest, DestructionOutcome, FactorKind,
+    AuthMethod, DestroyLifecycleRequest, DestructionOutcome, FactorKind,
     GeneratedKey as WscdGeneratedKey, KeyForm, KeyId, KeyInfo, KeyStorageType, LifecycleState,
     OperationProgress, RegisterLifecycleRequest, RegistrationOutcome, RotateLifecycleRequest,
     RotationOutcome, SecurityProperties, Signature,
@@ -913,11 +913,12 @@ impl WscdPlugin for Fido2SignPlugin {
         // case is `AttestedDedicatedHardware`. A `"none"`/self-attestation
         // statement (or no attestation object at all) proves nothing
         // independently checkable, so it is `Unattested`.
-        let certification = if key.has_dedicated_hardware_chain {
-            CertificationLevel::AttestedDedicatedHardware
-        } else {
-            CertificationLevel::Unattested
-        };
+        // Re-read the stored attestation object rather than trusting only
+        // the legacy boolean: android-key needs the KeyMint extension to
+        // distinguish StrongBox (dedicated) from a TEE (shared), including
+        // for state exported before that parser existed (#146).
+        let certification =
+            preview_sign_protocol::attestation_object_certification_level(&key.attestation_object);
         Ok(SecurityProperties {
             key_storage: KeyStorageType::Hardware,
             user_authentication: vec![],
@@ -1055,6 +1056,7 @@ impl WscdPlugin for Fido2SignPlugin {
 #[cfg(test)]
 mod state_persistence_tests {
     use super::*;
+    use crate::types::CertificationLevel;
     use crate::types::Secret;
 
     struct UnusedTransport;
@@ -1287,25 +1289,39 @@ mod state_persistence_tests {
         assert!(plugin.lifecycle.lock().unwrap().is_empty());
     }
 
-    /// `security_properties().certification` must follow the STORED
-    /// `has_dedicated_hardware_chain` flag, in both directions - this is
-    /// what actually makes a real/no-chain attestation object (see
-    /// `preview_sign_protocol`'s own `attestation_object_has_dedicated_hardware_chain`
-    /// tests for how that flag gets computed) show up correctly once a key
-    /// is generated and its `security_properties()` is later queried.
-    ///
-    /// Confirmed non-vacuous: hardcoding `certification` back to a fixed
-    /// value (this plugin's old, pre-fix behavior) makes the second
-    /// assertion below fail, since a key with no chain would then be
-    /// reported the same as one with a real chain - checked, then restored.
+    /// `security_properties().certification` follows the stored attestation
+    /// object itself, not a caller-editable cached boolean. This also lets
+    /// restored android-key state gain the correct StrongBox/TEE classification.
     #[test]
-    fn security_properties_certification_follows_the_stored_chain_flag() {
+    fn security_properties_certification_follows_the_stored_attestation_object() {
+        use ciborium::Value;
+        let encode = |fmt: &str, x5c: bool| {
+            let object = Value::Map(vec![
+                (Value::Integer(1.into()), Value::Text(fmt.to_string())),
+                (Value::Integer(2.into()), Value::Bytes(vec![0; 37])),
+                (
+                    Value::Integer(3.into()),
+                    Value::Map(if x5c {
+                        vec![(
+                            Value::Text("x5c".into()),
+                            Value::Array(vec![Value::Bytes(vec![1, 2, 3])]),
+                        )]
+                    } else {
+                        vec![]
+                    }),
+                ),
+            ]);
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&object, &mut bytes).unwrap();
+            bytes
+        };
+
         let mut exported = sample_exported_state();
         exported.keys[0].kid = "fido-real-chain".to_string();
-        exported.keys[0].has_dedicated_hardware_chain = true;
+        exported.keys[0].attestation_object = encode("packed", true);
         let mut no_chain = exported.keys[0].clone();
         no_chain.kid = "fido-no-chain".to_string();
-        no_chain.has_dedicated_hardware_chain = false;
+        no_chain.attestation_object = encode("none", false);
         exported.keys.push(no_chain);
 
         let bytes = serde_json::to_vec(&exported).unwrap();

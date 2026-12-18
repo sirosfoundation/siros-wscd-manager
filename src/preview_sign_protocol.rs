@@ -611,49 +611,96 @@ fn get_value_by_text<'a>(map: &'a [(Value, Value)], key: &str) -> Option<&'a Val
 /// doc comment, `crate::types`) of crediting hardware evidence only when it
 /// is actually, structurally present.
 ///
-/// ONE EXCEPTION, in the other direction: the `"android-key"` format's
-/// `x5c` chain is NOT, by itself, enough to tell a StrongBox-backed key from
-/// a TEE-backed one — both produce a real, verifiable certificate chain
-/// rooted the same way; only the certificate's own KeyMint
-/// `attestationSecurityLevel` extension (OID `1.3.6.1.4.1.11129.2.1.17`)
-/// says which, and this crate does not parse X.509 extensions. This matters
-/// for real input here, not just in theory: this plugin's CTAP2 transport
-/// (BLE/NFC/USB) can reach an Android phone acting as a roaming
-/// hybrid/caBLE authenticator, whose own on-device attestation can
-/// legitimately be `"android-key"`+TEE-backed (no StrongBox on that
-/// device). Crediting that as `AttestedDedicatedHardware` would be
-/// exactly the "trust self-reported capability" failure mode this
-/// crate's certification redesign exists to avoid — so `"android-key"`
-/// fails closed to "no chain" here unconditionally, pending real
-/// certificate-extension parsing (tracked separately, not done in this
-/// function).
-pub fn attestation_object_has_dedicated_hardware_chain(attestation_object: &[u8]) -> bool {
+/// `"android-key"` needs one additional check: its `x5c` chain alone cannot
+/// distinguish StrongBox from a TEE. The leaf certificate's KeyMint
+/// KeyDescription extension (OID `1.3.6.1.4.1.11129.2.1.17`) carries the
+/// authoritative `attestationSecurityLevel`; malformed certificates,
+/// missing/duplicate extensions and unknown levels all fail closed.
+pub fn attestation_object_certification_level(
+    attestation_object: &[u8],
+) -> crate::types::CertificationLevel {
+    use crate::types::CertificationLevel;
+
     let Ok(value) = ciborium::de::from_reader::<Value, _>(attestation_object) else {
-        return false;
+        return CertificationLevel::Unattested;
     };
     let Some(map) = value.as_map() else {
-        return false;
+        return CertificationLevel::Unattested;
     };
-    if get_value_by_int(map, 1).and_then(|v| v.as_text()) == Some("android-key") {
-        return false;
-    }
     let Some(att_stmt) = get_value_by_int(map, 3).and_then(|v| v.as_map()) else {
-        return false;
+        return CertificationLevel::Unattested;
     };
-    match get_value_by_text(att_stmt, "x5c").and_then(|v| v.as_array()) {
-        // Every entry must actually be a non-empty certificate byte string -
-        // `x5c: [null]` or `x5c: [h'']` is structurally present but carries
-        // no real certificate bytes, and must not be credited the same as a
-        // genuine chain (same fail-closed philosophy as the empty-array
-        // case right below it).
-        Some(certs) => {
-            !certs.is_empty()
-                && certs
-                    .iter()
-                    .all(|c| c.as_bytes().is_some_and(|b| !b.is_empty()))
-        }
-        None => false,
+    let Some(certs) = get_value_by_text(att_stmt, "x5c").and_then(|v| v.as_array()) else {
+        return CertificationLevel::Unattested;
+    };
+    if certs.is_empty()
+        || !certs
+            .iter()
+            .all(|c| c.as_bytes().is_some_and(|b| !b.is_empty()))
+    {
+        return CertificationLevel::Unattested;
     }
+
+    if get_value_by_int(map, 1).and_then(|v| v.as_text()) == Some("android-key") {
+        let Some(leaf) = certs[0].as_bytes() else {
+            return CertificationLevel::Unattested;
+        };
+        return match android_key_attestation_security_level(leaf) {
+            Some(2) => CertificationLevel::AttestedDedicatedHardware,
+            Some(1) => CertificationLevel::AttestedSharedEnvironment,
+            _ => CertificationLevel::Unattested,
+        };
+    }
+
+    CertificationLevel::AttestedDedicatedHardware
+}
+
+/// Backwards-compatible dedicated-hardware predicate for callers that only
+/// need a boolean. Android TEE evidence is deliberately not "dedicated".
+pub fn attestation_object_has_dedicated_hardware_chain(attestation_object: &[u8]) -> bool {
+    attestation_object_certification_level(attestation_object)
+        == crate::types::CertificationLevel::AttestedDedicatedHardware
+}
+
+/// Extract `KeyDescription.attestationSecurityLevel`, the second field of
+/// the Android Key Attestation extension. Parsing the X.509 certificate and
+/// every element of KeyDescription (rather than searching for bytes) keeps
+/// malformed or lookalike input from producing an assurance claim.
+fn android_key_attestation_security_level(certificate_der: &[u8]) -> Option<u8> {
+    use x509_cert::der::{asn1::AnyRef, Decode, Reader, Tag, Tagged};
+    use x509_cert::Certificate;
+
+    const KEY_DESCRIPTION_OID: x509_cert::der::oid::ObjectIdentifier =
+        x509_cert::der::oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.11129.2.1.17");
+
+    let certificate = Certificate::from_der(certificate_der).ok()?;
+    let tbs_certificate = certificate.tbs_certificate();
+    let all_extensions = tbs_certificate.extensions();
+    let extensions = all_extensions.as_ref()?;
+    let mut matching = extensions
+        .iter()
+        .filter(|extension| extension.extn_id == KEY_DESCRIPTION_OID);
+    let extension = matching.next()?;
+    if matching.next().is_some() {
+        return None;
+    }
+
+    let description = AnyRef::from_der(extension.extn_value.as_bytes()).ok()?;
+    description
+        .sequence(|reader| {
+            let _attestation_version = AnyRef::decode(reader)?;
+            let level = AnyRef::decode(reader)?;
+            if level.tag() != Tag::Enumerated || level.value().len() != 1 {
+                return Err(Tag::Enumerated.unexpected_error(None).to_error());
+            }
+            // The remaining KeyMint fields are not interpreted here, but
+            // decode them all so trailing garbage cannot be accepted.
+            while !reader.is_finished() {
+                let _ = AnyRef::decode(reader)?;
+            }
+            Ok(level.value()[0])
+        })
+        .ok()
 }
 
 /// Build the `previewSign.generateKey` CTAP2 extension input:
