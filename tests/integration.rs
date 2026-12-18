@@ -2276,7 +2276,8 @@ mod tests {
         );
 
         // The host's claim is only believed when THIS assertion confirms
-        // user verification: with the UV flag unset it is possession only.
+        // user verification. On a user-verifying transport UV=0 is refused
+        // before a signature or factor report can escape (#105).
         mock.set_report_uv(false);
         let unverified = plugin
             .sign_with_factors(
@@ -2288,14 +2289,8 @@ mod tests {
                 &NoopProgress,
             )
             .await
-            .unwrap();
-        assert!(!unverified.factors.satisfies_two_categories());
-        assert_eq!(unverified.factors.factors().len(), 1);
-        assert!(unverified
-            .factors
-            .shortfall()
-            .unwrap()
-            .contains("user-verified flag"));
+            .unwrap_err();
+        assert!(matches!(unverified, WscdError::AuthRequired));
         mock.set_report_uv(true);
 
         // The host cannot assert possession.
