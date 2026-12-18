@@ -65,10 +65,8 @@ impl Ctap2Transport for BrowserLikeTransport {
 }
 
 fn sealed_state(plaintext: &[u8]) -> (Vec<u8>, [u8; 32]) {
-    let mut key = [0u8; 32];
-    let mut nonce = [0u8; 12];
-    rand::fill(&mut key);
-    rand::fill(&mut nonce);
+    let key = rand::random::<[u8; 32]>();
+    let nonce = rand::random::<[u8; 12]>();
     let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
     let nonce_ref: &Nonce<aes_gcm::aead::consts::U12> = (&nonce).into();
     let ciphertext = cipher
