@@ -448,7 +448,7 @@ impl AndroidKeystorePlugin {
         // Policy is host-supplied and REQUIRED (issue #183): refuse the
         // shapes the platform cannot enforce HERE, at the boundary, with a
         // clear error - never a silent downgrade, never an invented default.
-        policy.validate()?;
+        policy.validate(PLUGIN_ID)?;
         if !supported(algorithm) {
             return Err(WscdError::Unsupported {
                 plugin: PLUGIN_ID.to_string(),
@@ -1245,15 +1245,17 @@ mod tests {
             )
             .await
             .expect_err("STRONG biometric has no validity window");
-        assert!(matches!(err, WscdError::Plugin(_)), "got {err:?}");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
         assert!(
             fake.keys.lock().unwrap().is_empty(),
             "nothing was generated"
         );
     }
 
-    /// A method this crate does not know is refused — an unenforceable
-    /// policy must never silently succeed as something else.
+    /// A method this crate does not know is refused as the plugin's own
+    /// `Unsupported` (issue #183: SDK callers distinguish it from a generic
+    /// plugin failure) — an unenforceable policy must never silently
+    /// succeed as something else.
     #[tokio::test]
     async fn an_unknown_user_authentication_method_is_refused() {
         let fake = std::sync::Arc::new(FakeCallback::new(true));
@@ -1271,7 +1273,7 @@ mod tests {
             )
             .await
             .expect_err("an unknown method must be refused");
-        assert!(matches!(err, WscdError::Plugin(_)), "got {err:?}");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
         assert!(fake.keys.lock().unwrap().is_empty());
     }
 
@@ -1289,6 +1291,32 @@ mod tests {
                 .expect_err("the generic path must not invent a policy");
             assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
         }
+        assert!(fake.keys.lock().unwrap().is_empty());
+    }
+
+    /// A window with NO authentication method is a contradiction the
+    /// platform cannot give meaning to: the window says "one
+    /// authentication unlocks for N seconds", an empty methods list says
+    /// "no authentication is ever asked". Refused, nothing generated —
+    /// never a key baked with something undefined (issue #183).
+    #[tokio::test]
+    async fn a_validity_window_without_authentication_methods_is_refused() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        let err = plugin
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                crate::types::KeyPolicy {
+                    user_authentication_methods: vec![],
+                    authentication_validity_seconds: 30,
+                    unlocked_device_required: true,
+                },
+                &NoopProgress,
+            )
+            .await
+            .expect_err("a window with no methods is not a policy");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
         assert!(fake.keys.lock().unwrap().is_empty());
     }
 

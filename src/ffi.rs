@@ -728,6 +728,11 @@ impl From<FfiAndroidKeystoreSecurityLevel> for InternalAndroidKeystoreSecurityLe
 ///   `FfiWscdError::Plugin`/`Callback` same as any other plugin's callback.
 #[cfg(feature = "plugin-android-keystore")]
 #[uniffi::export(callback_interface)]
+// The policy threading (issue #183) grew `generate` past clippy's argument
+// budget, on this FFI mirror of the callback trait as on the trait itself:
+// the alternatives — a policy struct on one method — would make the one
+// host bridge that implements it indirect for no gain.
+#[allow(clippy::too_many_arguments)]
 pub trait FfiAndroidKeystoreCallback: Send + Sync {
     /// `algorithm` is `ES256` (secp256r1, SHA-256) or `ES384` (secp384r1,
     /// SHA-384); `strong_box` is never set for `ES384`. The KEY POLICY
