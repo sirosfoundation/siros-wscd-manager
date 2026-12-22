@@ -550,6 +550,94 @@ pub enum AndroidKeystoreSecurityLevel {
     Unknown,
 }
 
+/// The key policy a HOST supplies for a generation — this crate NEVER
+/// invents one (AGENTS.md: "policy is never hard-coded in
+/// siros-wscd-manager"). Every member is the host's decision; the platform
+/// bakes exactly these into the key and its attestation chain, which the
+/// backend's instance-key gate reads back — the trust decision stays the
+/// backend's, which is the point.
+///
+/// The SDKs expose this record as settings; the sample apps expose it in
+/// their settings UI. A generation entry that needs a policy takes it as a
+/// REQUIRED parameter — there is no default to fall back to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyPolicy {
+    /// Per-use user authentication methods: [`KeyPolicy::BIOMETRIC`] (STRONG
+    /// biometric on Android) and/or [`KeyPolicy::DEVICE_CREDENTIAL`].
+    /// Empty = no per-use user authentication.
+    pub user_authentication_methods: Vec<String>,
+    /// Seconds one successful `device_credential` authentication unlocks the
+    /// key (0 = per-use authentication). A window > 0 is only valid with
+    /// `device_credential`-only methods — the platform has NO validity window
+    /// for STRONG biometric keys.
+    pub authentication_validity_seconds: u32,
+    /// Whether the device must be unlocked at signing time.
+    pub unlocked_device_required: bool,
+}
+
+impl KeyPolicy {
+    /// `AUTH_BIOMETRIC_STRONG` on Android: a per-use strong-biometric
+    /// ceremony bound to the exact signature being made.
+    pub const BIOMETRIC: &str = "biometric";
+    /// `AUTH_DEVICE_CREDENTIAL` on Android: PIN/pattern/password (or a
+    /// biometric unlock) at the lock screen, with an optional
+    /// [`Self::authentication_validity_seconds`] window.
+    pub const DEVICE_CREDENTIAL: &str = "device_credential";
+
+    /// Refuses the shapes the platform cannot enforce — fail at the boundary
+    /// with a clear error, never a silent downgrade (AGENTS.md). The
+    /// historical cost of not doing so was eight per-use biometric
+    /// ceremonies per diploma issuance (issue #183). `plugin_id` names the
+    /// plugin the policy is for: the refusals are that plugin's
+    /// `Unsupported`, not a generic failure — SDK callers distinguish them.
+    pub fn validate(&self, plugin_id: &str) -> Result<(), crate::error::WscdError> {
+        for method in &self.user_authentication_methods {
+            if method != Self::BIOMETRIC && method != Self::DEVICE_CREDENTIAL {
+                return Err(crate::error::WscdError::Unsupported {
+                    plugin: plugin_id.to_string(),
+                    op: format!(
+                        "key policy with user authentication method '{method}': this crate knows only '{}' and '{}'",
+                        Self::BIOMETRIC,
+                        Self::DEVICE_CREDENTIAL,
+                    ),
+                });
+            }
+        }
+        if self.authentication_validity_seconds > 0
+            && self
+                .user_authentication_methods
+                .iter()
+                .any(|m| m == Self::BIOMETRIC)
+        {
+            return Err(crate::error::WscdError::Unsupported {
+                plugin: plugin_id.to_string(),
+                op: format!(
+                    "key policy with a {}s authentication validity window and '{}' (STRONG) methods: \
+                     the platform has no window for strong-biometric keys",
+                    self.authentication_validity_seconds,
+                    Self::BIOMETRIC,
+                ),
+            });
+        }
+        // A window with NO authentication method is not a policy the
+        // platform can give meaning to: the window says "one authentication
+        // unlocks for N seconds", and an empty methods list says "no
+        // authentication is ever asked". Refuse the contradiction instead of
+        // letting the host bake in something undefined.
+        if self.authentication_validity_seconds > 0 && self.user_authentication_methods.is_empty() {
+            return Err(crate::error::WscdError::Unsupported {
+                plugin: plugin_id.to_string(),
+                op: format!(
+                    "key policy with a {}s authentication validity window but no user authentication methods: \
+                     a window must name what one authentication unlocks",
+                    self.authentication_validity_seconds,
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "plugin-android-keystore")]
 impl AndroidKeystoreSecurityLevel {
     /// Maps to the generic [`KeyStorageType`] CS-04 §7.1.3 vocabulary, for

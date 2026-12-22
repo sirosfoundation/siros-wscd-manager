@@ -145,6 +145,10 @@ pub trait Ctap2Transport: Send + Sync {
 /// the same granularity every other plugin's [`AuthCallback::request_webauthn_assertion`]
 /// already uses for a platform-UI-bound operation.
 #[cfg(feature = "plugin-android-keystore")]
+// The policy threading (issue #183) grew `generate` past clippy's argument
+// budget: the alternatives — a policy struct on one method of this trait —
+// would make the one host bridge that implements it indirect for no gain.
+#[allow(clippy::too_many_arguments)]
 #[async_trait]
 pub trait AndroidKeystoreCallback: Send + Sync {
     /// Generates an EC SIGN key for `algorithm` (origin GENERATED) under
@@ -157,10 +161,15 @@ pub trait AndroidKeystoreCallback: Send + Sync {
     /// (StrongBox is P-256 only). The host must generate exactly the key
     /// asked for or fail; the plugin checks the public key's curve.
     ///
-    /// Credential-signing keys are generated with `biometric` and
-    /// `device_credential` per-use methods and `unlocked_device_required=true`.
-    /// The host MUST enforce those generation options and bind any biometric
-    /// prompt to the exact `Signature`/CryptoObject consumed by [`Self::sign`].
+    /// The KEY POLICY arrives from the host (`user_authentication_methods`,
+    /// `authentication_validity_seconds`, `unlocked_device_required`) and
+    /// the host MUST bake exactly these into the key: per-use methods bound
+    /// to the exact `Signature`/CryptoObject consumed by [`Self::sign`], a
+    /// validity window (seconds, 0 = per-use) where the host asked for one,
+    /// and the unlocked-device requirement as supplied. siros-wscd-manager
+    /// never invents or downgrades a policy (issue #183): what arrives here
+    /// is what the Keystore enforces and what the key's attestation chain
+    /// discloses.
     ///
     /// Returns [`crate::error::WscdError::StrongBoxUnavailable`] specifically
     /// when `strong_box` was requested and this device has none (or cannot
@@ -174,6 +183,7 @@ pub trait AndroidKeystoreCallback: Send + Sync {
         attestation_challenge: Option<&[u8]>,
         strong_box: bool,
         user_authentication_methods: &[String],
+        authentication_validity_seconds: u32,
         unlocked_device_required: bool,
     ) -> Result<crate::types::AndroidKeystoreSecurityLevel>;
 

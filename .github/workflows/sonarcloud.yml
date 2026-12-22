@@ -32,11 +32,13 @@ jobs:
 
       # Without a report the quality gate reads new code as 0% covered, and
       # the `main` ruleset's coverage condition then blocks every pull request
-      # that adds a line — including dependabot's. Same feature set as the
-      # `Test` job in ci.yml, so the two measure the same suite.
+      # that adds a line — including dependabot's. The FULL plugin feature
+      # set, the same one ci.yml's Test job runs (the android-keystore and
+      # apple-se plugin suites are part of what must be measured; a narrow
+      # set reads their cfg-gated tests' code as uncovered).
       - name: Coverage
         run: |
-          cargo llvm-cov --locked --features plugin-r2ps \
+          cargo llvm-cov --locked --features native,plugin-r2ps,plugin-android-keystore,plugin-apple-se \
             --lcov --output-path lcov.info
           echo "lcov.info: $(wc -l < lcov.info) lines"
 
