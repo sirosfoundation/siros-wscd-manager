@@ -2601,6 +2601,7 @@ mod tests {
                 _attestation_challenge: Option<&[u8]>,
                 _strong_box: bool,
                 _user_authentication_methods: &[String],
+                _authentication_validity_seconds: u32,
                 _unlocked_device_required: bool,
             ) -> Result<AndroidKeystoreSecurityLevel> {
                 use p256::elliptic_curve::sec1::ToSec1Point;
@@ -2657,18 +2658,39 @@ mod tests {
                 default_plugin: PLUGIN_ID.to_string(),
                 ..Default::default()
             });
-            manager.register_plugin(android_keystore);
+            manager.register_plugin(android_keystore.clone());
             manager.register_plugin(fido_plugin);
 
             let auth = StubAuth;
             let progress = NoopProgress;
 
-            // WIA: forced to android-keystore via the bypass, regardless of
-            // fido2 also being registered.
-            let wia_key = manager
-                .generate_key_with_plugin(PLUGIN_ID, Algorithm::ES256, &auth, &progress)
+            // WIA: forced to android-keystore through the challenge entry
+            // with an EXPLICIT host policy (issue #183: policy is host-
+            // supplied and REQUIRED — the generic generate_key_with_plugin
+            // path has no policy source and this plugin refuses it), then
+            // bound to the plugin exactly as the FFI entry binds it (a
+            // direct Rust caller must bind the kid itself - see
+            // `AndroidKeystorePlugin::generate_key_with_challenge`'s doc
+            // comment).
+            let wia_key = android_keystore
+                .generate_key_with_challenge(
+                    Algorithm::ES256,
+                    &[0x42; 32],
+                    siros_wscd_manager::types::KeyPolicy {
+                        user_authentication_methods: vec![
+                            siros_wscd_manager::types::KeyPolicy::BIOMETRIC.to_string(),
+                            siros_wscd_manager::types::KeyPolicy::DEVICE_CREDENTIAL.to_string(),
+                        ],
+                        authentication_validity_seconds: 0,
+                        unlocked_device_required: true,
+                    },
+                    &progress,
+                )
                 .await
                 .expect("WIA's forced android-keystore generation must succeed");
+            manager
+                .bind_keys(PLUGIN_ID, [wia_key.kid.clone()])
+                .expect("the WIA key must bind to android-keystore");
 
             // KA: pluggable, candidate list includes fido2 - must be able to
             // select/succeed on fido2 independently of whatever WIA did.

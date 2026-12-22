@@ -730,7 +730,11 @@ impl From<FfiAndroidKeystoreSecurityLevel> for InternalAndroidKeystoreSecurityLe
 #[uniffi::export(callback_interface)]
 pub trait FfiAndroidKeystoreCallback: Send + Sync {
     /// `algorithm` is `ES256` (secp256r1, SHA-256) or `ES384` (secp384r1,
-    /// SHA-384); `strong_box` is never set for `ES384`.
+    /// SHA-384); `strong_box` is never set for `ES384`. The KEY POLICY
+    /// (`user_authentication_methods`, `authentication_validity_seconds`,
+    /// `unlocked_device_required`) is the host SDK's own setting, threaded
+    /// through this crate untouched (issue #183): the host MUST bake exactly
+    /// these into the key — its attestation chain discloses them.
     fn generate(
         &self,
         alias: String,
@@ -738,6 +742,7 @@ pub trait FfiAndroidKeystoreCallback: Send + Sync {
         attestation_challenge: Option<Vec<u8>>,
         strong_box: bool,
         user_authentication_methods: Vec<String>,
+        authentication_validity_seconds: u32,
         unlocked_device_required: bool,
     ) -> Result<FfiAndroidKeystoreSecurityLevel, FfiWscdError>;
 
@@ -1229,6 +1234,7 @@ impl cb::AndroidKeystoreCallback for AndroidKeystoreCallbackBridge {
         attestation_challenge: Option<&[u8]>,
         strong_box: bool,
         user_authentication_methods: &[String],
+        authentication_validity_seconds: u32,
         unlocked_device_required: bool,
     ) -> crate::error::Result<InternalAndroidKeystoreSecurityLevel> {
         self.inner
@@ -1238,6 +1244,7 @@ impl cb::AndroidKeystoreCallback for AndroidKeystoreCallbackBridge {
                 attestation_challenge.map(|c| c.to_vec()),
                 strong_box,
                 user_authentication_methods.to_vec(),
+                authentication_validity_seconds,
                 unlocked_device_required,
             )
             .map(Into::into)
@@ -2105,18 +2112,52 @@ impl FfiWscdManager {
 
 // ─── Android Keystore plugin registration ───────────────────────────────────
 
+/// The key policy a HOST supplies for an android-keystore key generation
+/// (issue #183): siros-wscd-manager NEVER invents one — every member is the
+/// host's decision, the Keystore bakes exactly these into the key and its
+/// attestation chain, and go-wallet-backend's instance-key gate reads them
+/// back (the trust decision stays the backend's). The SDKs expose this as
+/// settings; the sample apps expose it in their settings UI. Generation
+/// entries take it as a REQUIRED parameter — there is no default.
+#[cfg(feature = "plugin-android-keystore")]
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiKeyPolicy {
+    /// Per-use user authentication methods: `"biometric"` (STRONG biometric
+    /// on Android) and/or `"device_credential"`. Empty = no per-use user
+    /// authentication.
+    pub user_authentication_methods: Vec<String>,
+    /// Seconds one successful `"device_credential"` authentication unlocks
+    /// the key (0 = per-use authentication). A window > 0 is only valid with
+    /// `"device_credential"`-only methods: the platform has no validity
+    /// window for STRONG biometric keys — the crate refuses the combination
+    /// at the boundary, never a silent downgrade.
+    pub authentication_validity_seconds: u32,
+    /// Whether the device must be unlocked at signing time.
+    pub unlocked_device_required: bool,
+}
+
+#[cfg(feature = "plugin-android-keystore")]
+impl From<FfiKeyPolicy> for crate::types::KeyPolicy {
+    fn from(policy: FfiKeyPolicy) -> Self {
+        Self {
+            user_authentication_methods: policy.user_authentication_methods,
+            authentication_validity_seconds: policy.authentication_validity_seconds,
+            unlocked_device_required: policy.unlocked_device_required,
+        }
+    }
+}
+
 #[cfg(feature = "plugin-android-keystore")]
 #[uniffi::export]
 impl FfiWscdManager {
     /// Register the Android Keystore plugin under
     /// [`crate::plugins::android_keystore::PLUGIN_ID`] (`"android-keystore"`).
     ///
-    /// One instance serves both WIA's forced path
-    /// (`get_plugin_by_id("android-keystore")`/`generate_key_with_plugin`)
-    /// and KA's pluggable path (`generate_key_for_level`/`resolve_for_generate`) -
-    /// see [`crate::plugins::android_keystore::AndroidKeystorePlugin`]'s doc
-    /// comment. Register it exactly once per process, like every other
-    /// plugin.
+    /// Register it exactly once per process, like every other plugin. The
+    /// plugin's keys are made only through host-policy-carrying entries —
+    /// WIA's [`generate_android_keystore_key_with_challenge`] (issue #183:
+    /// the generic `generate_key`/`generate_key_with_plugin` paths have no
+    /// policy source and are refused for this plugin).
     pub fn register_android_keystore_plugin(
         &self,
         callback: Box<dyn FfiAndroidKeystoreCallback>,
@@ -2188,8 +2229,10 @@ impl FfiWscdManager {
     }
 
     /// Generate a key with the Android Keystore plugin under a
-    /// CALLER-SUPPLIED attestation challenge, instead of the random one
-    /// `generate_key`/`generate_key_for_level` use.
+    /// CALLER-SUPPLIED attestation challenge and a REQUIRED host-supplied
+    /// key policy (issue #183), instead of the random challenge and
+    /// manager-invented policy `generate_key`/`generate_key_for_level` use
+    /// for other plugins.
     ///
     /// **This is what Wallet Instance Attestation's instance-key
     /// provisioning must use.** Per siros-sdk-kotlin #312's
@@ -2199,14 +2242,19 @@ impl FfiWscdManager {
     /// the host side and pass it here as `attestation_challenge`. Never use
     /// `generate_key_with_plugin("android-keystore", ...)` for WIA: it
     /// would attest under a random challenge the backend's fixed formula
-    /// cannot reproduce, making the attestation unverifiable.
+    /// cannot reproduce, making the attestation unverifiable. The POLICY is
+    /// equally the host's: the Keystore bakes exactly `policy` into the
+    /// key, the attestation chain discloses it, and the backend's gate
+    /// decides — siros-wscd-manager never invents or downgrades one.
     pub fn generate_android_keystore_key_with_challenge(
         &self,
         attestation_challenge: Vec<u8>,
         algorithm: FfiAlgorithm,
+        policy: FfiKeyPolicy,
         progress: Box<dyn FfiProgressCallback>,
     ) -> Result<FfiGeneratedKey, FfiWscdError> {
         let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
+        let policy: crate::types::KeyPolicy = policy.into();
         let (_operation, mut mgr) = self.start_operation()?;
         let plugin = mgr
             .get_plugin_by_id(crate::plugins::android_keystore::PLUGIN_ID)
@@ -2222,6 +2270,7 @@ impl FfiWscdManager {
             .block_on(android_keystore.generate_key_with_challenge(
                 algorithm.into(),
                 &attestation_challenge,
+                policy,
                 &progress_bridge,
             ))?;
         // This bypasses `WscdManager::generate_key_on` (which every other

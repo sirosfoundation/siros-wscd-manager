@@ -57,13 +57,14 @@ pub const PLUGIN_ID: &str = "android-keystore";
 ///
 /// Every key is generated with Android Key Attestation - always attested,
 /// no "unattested" path, since both WIA and KA always want the attestation
-/// chain - but NOT always with the same kind of challenge: KA's path
-/// (`WscdPlugin::generate_key`) uses a fresh random 32-byte challenge per
-/// key, exactly like [`crate::plugins::fido2_sign::Fido2SignPlugin`]'s own
-/// random `client_data_hash`, since KA has no external contract to satisfy;
-/// WIA's path (`generate_key_with_challenge`) uses whatever challenge the
-/// caller supplies, which it needs to be a SPECIFIC value, not a random
-/// one - see that method's doc comment.
+/// chain - and ALWAYS with an explicit host-supplied [`KeyPolicy`]:
+/// siros-wscd-manager never invents one (issue #183; the historical
+/// hard-coded per-use policy cost eight biometric ceremonies per diploma
+/// issuance). The policy is REQUIRED on every generation entry of this
+/// plugin; the generic [`WscdPlugin::generate_key`] path has no policy
+/// source and this plugin refuses it. WIA's path
+/// ([`Self::generate_key_with_challenge`]) additionally binds the
+/// SPECIFIC server-issued challenge - see that method's doc comment.
 pub struct AndroidKeystorePlugin {
     callback: Box<dyn AndroidKeystoreCallback>,
     state: Mutex<PluginState>,
@@ -109,13 +110,40 @@ struct StoredAndroidKey {
     client_data_hash: Vec<u8>,
     /// Where `AndroidKeystoreCallback::generate` confirmed this key landed.
     security_level: AndroidKeystoreSecurityLevel,
-    /// Per-use authentication methods this key was created with (always
-    /// empty today — see this type's class doc comment on why this plugin
-    /// only ever does best-effort generation — kept as a field so a future
-    /// `createKey`-style policy path has somewhere to record it without a
-    /// wire-shape change).
+    /// The per-use authentication methods the HOST's policy asked for at
+    /// generation ([`KeyPolicy::user_authentication_methods`]). The serde
+    /// default is a HISTORICAL FACT, not an invented policy: records written
+    /// before policy was externalized (issue #183) were generated with this
+    /// exact hard-coded pair, and a missing field means one of those.
+    #[serde(default = "legacy_user_authentication_methods")]
     user_authentication_methods: Vec<String>,
+    /// Seconds one device-credential authentication unlocked the key
+    /// ([`KeyPolicy::authentication_validity_seconds`]). Default 0 is the
+    /// historical fact: pre-#183 keys were per-use.
+    #[serde(default)]
+    authentication_validity_seconds: u32,
+    /// Whether the key demands an unlocked device at signing time
+    /// ([`KeyPolicy::unlocked_device_required`]). Default true is the
+    /// historical fact: pre-#183 keys always did.
+    #[serde(default = "legacy_unlocked_device_required")]
+    unlocked_device_required: bool,
     created_at: i64,
+}
+
+/// The user-authentication methods of a pre-#183 record: the policy this
+/// plugin hard-coded before policy belonged to the host. A recorded FACT
+/// about keys that exist, never a policy for new ones.
+fn legacy_user_authentication_methods() -> Vec<String> {
+    vec![
+        crate::types::KeyPolicy::BIOMETRIC.to_string(),
+        crate::types::KeyPolicy::DEVICE_CREDENTIAL.to_string(),
+    ]
+}
+
+/// [`legacy_user_authentication_methods`]'s companion: pre-#183 keys always
+/// demanded an unlocked device.
+fn legacy_unlocked_device_required() -> bool {
+    true
 }
 
 /// The algorithm of a record written before `StoredAndroidKey::algorithm`
@@ -278,9 +306,12 @@ impl AndroidKeystorePlugin {
         &self,
         algorithm: Algorithm,
         attestation_challenge: &[u8],
+        policy: &crate::types::KeyPolicy,
     ) -> Result<(String, AndroidKeystoreSecurityLevel)> {
         if !strongbox_supports(algorithm) {
-            return self.generate_in_tee(algorithm, attestation_challenge).await;
+            return self
+                .generate_in_tee(algorithm, attestation_challenge, policy)
+                .await;
         }
         let alias = Self::new_alias();
         match self
@@ -290,8 +321,9 @@ impl AndroidKeystorePlugin {
                 algorithm,
                 Some(attestation_challenge),
                 true,
-                &["biometric".to_string(), "device_credential".to_string()],
-                true,
+                &policy.user_authentication_methods,
+                policy.authentication_validity_seconds,
+                policy.unlocked_device_required,
             )
             .await
         {
@@ -313,7 +345,8 @@ impl AndroidKeystorePlugin {
                         ),
                     });
                 }
-                self.generate_in_tee(algorithm, attestation_challenge).await
+                self.generate_in_tee(algorithm, attestation_challenge, policy)
+                    .await
             }
             Err(e) => {
                 Err(Self::delete_after_failed_generate(self.callback.as_ref(), &alias, e).await)
@@ -327,6 +360,7 @@ impl AndroidKeystorePlugin {
         &self,
         algorithm: Algorithm,
         attestation_challenge: &[u8],
+        policy: &crate::types::KeyPolicy,
     ) -> Result<(String, AndroidKeystoreSecurityLevel)> {
         let alias = Self::new_alias();
         match self
@@ -336,8 +370,9 @@ impl AndroidKeystorePlugin {
                 algorithm,
                 Some(attestation_challenge),
                 false,
-                &["biometric".to_string(), "device_credential".to_string()],
-                true,
+                &policy.user_authentication_methods,
+                policy.authentication_validity_seconds,
+                policy.unlocked_device_required,
             )
             .await
         {
@@ -407,8 +442,13 @@ impl AndroidKeystorePlugin {
         &self,
         algorithm: Algorithm,
         attestation_challenge: &[u8],
+        policy: crate::types::KeyPolicy,
         progress: &dyn ProgressCallback,
     ) -> Result<GeneratedKey> {
+        // Policy is host-supplied and REQUIRED (issue #183): refuse the
+        // shapes the platform cannot enforce HERE, at the boundary, with a
+        // clear error - never a silent downgrade, never an invented default.
+        policy.validate()?;
         if !supported(algorithm) {
             return Err(WscdError::Unsupported {
                 plugin: PLUGIN_ID.to_string(),
@@ -427,7 +467,7 @@ impl AndroidKeystorePlugin {
             .await;
 
         let (alias, security_level) = self
-            .best_effort_generate(algorithm, attestation_challenge)
+            .best_effort_generate(algorithm, attestation_challenge, &policy)
             .await?;
 
         // From here on a real hardware key exists under `alias`. Any
@@ -437,7 +477,13 @@ impl AndroidKeystorePlugin {
         // state and unreachable by any later `delete_key` call, accumulating
         // silently on every retry.
         match self
-            .finish_generate_key(&alias, algorithm, security_level, attestation_challenge)
+            .finish_generate_key(
+                &alias,
+                algorithm,
+                security_level,
+                attestation_challenge,
+                &policy,
+            )
             .await
         {
             Ok(result) => {
@@ -461,6 +507,7 @@ impl AndroidKeystorePlugin {
         algorithm: Algorithm,
         security_level: AndroidKeystoreSecurityLevel,
         attestation_challenge: &[u8],
+        policy: &crate::types::KeyPolicy,
     ) -> Result<GeneratedKey> {
         let certificates = self.callback.certificate_chain(alias).await?;
         let public_key_jwk = self.callback.public_key_jwk(alias).await?;
@@ -478,10 +525,11 @@ impl AndroidKeystorePlugin {
             certificates,
             client_data_hash: attestation_challenge.to_vec(),
             security_level,
-            user_authentication_methods: vec![
-                "biometric".to_string(),
-                "device_credential".to_string(),
-            ],
+            // The policy the HOST supplied, recorded verbatim - it is what
+            // the Keystore baked into the key and its attestation chain.
+            user_authentication_methods: policy.user_authentication_methods.clone(),
+            authentication_validity_seconds: policy.authentication_validity_seconds,
+            unlocked_device_required: policy.unlocked_device_required,
             created_at: Self::now_unix(),
         };
         {
@@ -541,16 +589,21 @@ impl WscdPlugin for AndroidKeystorePlugin {
         &self,
         algorithm: Algorithm,
         _auth: &dyn AuthCallback,
-        progress: &dyn ProgressCallback,
+        _progress: &dyn ProgressCallback,
     ) -> Result<GeneratedKey> {
-        // No external contract on this challenge (unlike WIA's forced path,
-        // see `Self::generate_key_with_challenge`'s doc comment) - a fresh
-        // random one per key, exactly like `Fido2SignPlugin`'s own random
-        // `client_data_hash`.
-        let mut challenge = [0u8; 32];
-        rand::fill(&mut challenge);
-        self.generate_key_with_challenge(algorithm, &challenge, progress)
-            .await
+        // Policy is NEVER invented here (issue #183): the generic trait
+        // path has no policy source, so this plugin refuses rather than
+        // silently generating a key with one. Every android-keystore
+        // generation goes through a host-policy-carrying entry
+        // (`generate_key_with_challenge` - WIA's fixed hardware root; the
+        // host SDK's KA path supplies the same explicit policy).
+        Err(WscdError::Unsupported {
+            plugin: PLUGIN_ID.to_string(),
+            op: format!(
+                "generate_key({algorithm}): this plugin generates only with an explicit \
+                 host-supplied KeyPolicy (issue #183), which the generic path cannot carry"
+            ),
+        })
     }
 
     async fn sign(
@@ -685,6 +738,22 @@ mod tests {
     }
 
     struct NoAuth;
+
+    /// The STRICT policy the pre-#183 hard-coding described — per-use
+    /// biometric+device-credential, unlocked device — for tests that just
+    /// need a key made. Tests asserting on the policy round-trip supply
+    /// their own.
+    fn strict_policy() -> crate::types::KeyPolicy {
+        crate::types::KeyPolicy {
+            user_authentication_methods: vec![
+                crate::types::KeyPolicy::BIOMETRIC.to_string(),
+                crate::types::KeyPolicy::DEVICE_CREDENTIAL.to_string(),
+            ],
+            authentication_validity_seconds: 0,
+            unlocked_device_required: true,
+        }
+    }
+
     #[async_trait]
     impl AuthCallback for NoAuth {
         async fn request_pin(&self, _: &str) -> Result<Secret> {
@@ -737,6 +806,7 @@ mod tests {
         jwk: serde_json::Value,
         secret: Vec<u8>,
         user_authentication_methods: Vec<String>,
+        authentication_validity_seconds: u32,
         unlocked_device_required: bool,
         /// The EXACT bytes `generate` was called with for this alias - lets
         /// a test assert on what actually reached the (fake) Keystore, not
@@ -789,6 +859,7 @@ mod tests {
             attestation_challenge: Option<&[u8]>,
             strong_box: bool,
             user_authentication_methods: &[String],
+            authentication_validity_seconds: u32,
             unlocked_device_required: bool,
         ) -> Result<AndroidKeystoreSecurityLevel> {
             // Real StrongBox is P-256 only; the plugin must never ask.
@@ -848,6 +919,7 @@ mod tests {
                     jwk,
                     secret,
                     user_authentication_methods: user_authentication_methods.to_vec(),
+                    authentication_validity_seconds,
                     unlocked_device_required,
                     attestation_challenge: attestation_challenge.map(|c| c.to_vec()),
                 },
@@ -926,7 +998,12 @@ mod tests {
     async fn generate_key_uses_strongbox_when_available() {
         let plugin = AndroidKeystorePlugin::new(Box::new(FakeCallback::new(true)));
         let key = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         let props = plugin.security_properties(&key.kid).unwrap();
@@ -947,7 +1024,12 @@ mod tests {
         let callback = FakeCallback::new(false);
         let plugin = AndroidKeystorePlugin::new(Box::new(callback));
         let key = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .expect("best-effort generation must never refuse");
         let props = plugin.security_properties(&key.kid).unwrap();
@@ -964,7 +1046,12 @@ mod tests {
     async fn attestation_chain_carries_the_generation_challenge() {
         let plugin = AndroidKeystorePlugin::new(Box::new(FakeCallback::new(true)));
         let key = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         let chain = plugin
@@ -1005,6 +1092,8 @@ mod tests {
                 client_data_hash,
                 security_level: AndroidKeystoreSecurityLevel::StrongBox,
                 user_authentication_methods: vec![],
+                authentication_validity_seconds: 0,
+                unlocked_device_required: true,
                 created_at: 1_700_000_000,
             },
         );
@@ -1037,7 +1126,12 @@ mod tests {
         let fake = std::sync::Arc::new(FakeCallback::new(true));
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
         let key = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         let exported = plugin.export_state(&[7u8; 32]).unwrap();
@@ -1057,11 +1151,21 @@ mod tests {
         let fake = std::sync::Arc::new(FakeCallback::new(true));
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
         plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         let exported = plugin.export_state(&[7u8; 32]).unwrap();
@@ -1080,22 +1184,112 @@ mod tests {
     }
 
     /// M1: credential-signing keys require per-use biometric or device
-    /// credential authentication and an unlocked device.
+    /// The host's policy round-trips VERBATIM — methods, validity window,
+    /// unlocked-device — on BOTH the StrongBox and the TEE path: what the
+    /// Keystore bakes in is exactly what the host said, never a manager
+    /// invention or downgrade (issue #183). Checked against the fake's own
+    /// record of what `generate` RECEIVED, not the plugin's stored state.
     #[tokio::test]
-    async fn generation_requires_per_use_authentication_and_unlocked_device() {
+    async fn the_host_policy_round_trips_verbatim_on_both_hardware_paths() {
+        for strongbox_available in [true, false] {
+            let fake = std::sync::Arc::new(FakeCallback::new(strongbox_available));
+            let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+            let windowed = crate::types::KeyPolicy {
+                user_authentication_methods: vec![
+                    crate::types::KeyPolicy::DEVICE_CREDENTIAL.to_string()
+                ],
+                authentication_validity_seconds: 30,
+                unlocked_device_required: true,
+            };
+            plugin
+                .generate_key_with_challenge(
+                    Algorithm::ES256,
+                    &[0x42; 32],
+                    windowed.clone(),
+                    &NoopProgress,
+                )
+                .await
+                .unwrap();
+            let keys = fake.keys.lock().unwrap();
+            let key = keys.values().next().unwrap();
+            assert_eq!(
+                key.user_authentication_methods,
+                windowed.user_authentication_methods
+            );
+            assert_eq!(key.authentication_validity_seconds, 30);
+            assert!(key.unlocked_device_required);
+        }
+    }
+
+    /// A window with `biometric` (STRONG) methods is refused at the
+    /// boundary — the platform has no validity window for strong-biometric
+    /// keys, and a silent downgrade to per-use would report a policy the
+    /// host never chose (issue #183).
+    #[tokio::test]
+    async fn a_validity_window_with_biometric_methods_is_refused() {
         let fake = std::sync::Arc::new(FakeCallback::new(true));
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
-        plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+        let err = plugin
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                crate::types::KeyPolicy {
+                    user_authentication_methods: vec![
+                        crate::types::KeyPolicy::BIOMETRIC.to_string(),
+                        crate::types::KeyPolicy::DEVICE_CREDENTIAL.to_string(),
+                    ],
+                    authentication_validity_seconds: 30,
+                    unlocked_device_required: true,
+                },
+                &NoopProgress,
+            )
             .await
-            .unwrap();
-        let keys = fake.keys.lock().unwrap();
-        let key = keys.values().next().unwrap();
-        assert_eq!(
-            key.user_authentication_methods,
-            vec!["biometric".to_string(), "device_credential".to_string()]
+            .expect_err("STRONG biometric has no validity window");
+        assert!(matches!(err, WscdError::Plugin(_)), "got {err:?}");
+        assert!(
+            fake.keys.lock().unwrap().is_empty(),
+            "nothing was generated"
         );
-        assert!(key.unlocked_device_required);
+    }
+
+    /// A method this crate does not know is refused — an unenforceable
+    /// policy must never silently succeed as something else.
+    #[tokio::test]
+    async fn an_unknown_user_authentication_method_is_refused() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        let err = plugin
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                crate::types::KeyPolicy {
+                    user_authentication_methods: vec!["retina_scan".to_string()],
+                    authentication_validity_seconds: 0,
+                    unlocked_device_required: false,
+                },
+                &NoopProgress,
+            )
+            .await
+            .expect_err("an unknown method must be refused");
+        assert!(matches!(err, WscdError::Plugin(_)), "got {err:?}");
+        assert!(fake.keys.lock().unwrap().is_empty());
+    }
+
+    /// The generic `WscdPlugin::generate_key` path has no policy source,
+    /// so this plugin refuses it — policy is host-supplied or nothing
+    /// (issue #183); it is never invented to keep a path working.
+    #[tokio::test]
+    async fn the_generic_generate_path_refuses_without_a_policy() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        for algorithm in [Algorithm::ES256, Algorithm::ES384] {
+            let err = plugin
+                .generate_key(algorithm, &NoAuth, &NoopProgress)
+                .await
+                .expect_err("the generic path must not invent a policy");
+            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+        }
+        assert!(fake.keys.lock().unwrap().is_empty());
     }
 
     /// `delete_key` removes the plugin's own record AND asks the callback
@@ -1108,7 +1302,12 @@ mod tests {
         let callback = std::sync::Arc::new(FakeCallback::new(true));
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(callback.clone())));
         let key = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         assert_eq!(callback.aliases().await.unwrap().len(), 1);
@@ -1133,7 +1332,12 @@ mod tests {
         let callback = std::sync::Arc::new(FakeCallback::new(true));
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(callback.clone())));
         let key = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
 
@@ -1168,7 +1372,12 @@ mod tests {
         let plugin = AndroidKeystorePlugin::new(Box::new(callback));
 
         let err = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .expect_err("a failed cleanup of the half-made StrongBox key must propagate");
         assert!(err.to_string().contains("delete"), "{err}");
@@ -1194,7 +1403,12 @@ mod tests {
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(callback.clone())));
 
         let err = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .expect_err("a metadata failure after generation must propagate");
         assert!(err.to_string().contains("public_key_jwk"), "{err}");
@@ -1226,7 +1440,12 @@ mod tests {
         let plugin = AndroidKeystorePlugin::new(Box::new(callback));
 
         let err = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .expect_err("a failed TEE retry with failed cleanup must propagate");
         assert!(
@@ -1257,7 +1476,12 @@ mod tests {
         let strongbox_plugin =
             AndroidKeystorePlugin::new(Box::new(ArcCallback(strongbox_callback.clone())));
         strongbox_plugin
-            .generate_key_with_challenge(Algorithm::ES256, &challenge, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &challenge,
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         let strongbox_alias = strongbox_callback
@@ -1276,7 +1500,12 @@ mod tests {
         let tee_callback = std::sync::Arc::new(FakeCallback::new(false)); // no StrongBox -> TEE fallback
         let tee_plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(tee_callback.clone())));
         tee_plugin
-            .generate_key_with_challenge(Algorithm::ES256, &challenge, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &challenge,
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         let tee_alias = tee_callback
@@ -1300,7 +1529,7 @@ mod tests {
     async fn generate_key_with_challenge_refuses_an_empty_challenge() {
         let plugin = AndroidKeystorePlugin::new(Box::new(FakeCallback::new(true)));
         let err = plugin
-            .generate_key_with_challenge(Algorithm::ES256, &[], &NoopProgress)
+            .generate_key_with_challenge(Algorithm::ES256, &[], strict_policy(), &NoopProgress)
             .await
             .expect_err("an empty challenge must be refused");
         assert!(err.to_string().contains("empty"), "{err}");
@@ -1315,7 +1544,12 @@ mod tests {
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
 
         let p384 = plugin
-            .generate_key(Algorithm::ES384, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES384,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -1325,7 +1559,12 @@ mod tests {
         );
         assert_eq!(p384.public_key_jwk["crv"], "P-384");
         let p256 = plugin
-            .generate_key(Algorithm::ES256, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .unwrap();
         assert_eq!(fake.strongbox_attempts.load(Ordering::SeqCst), 1);
@@ -1401,7 +1640,12 @@ mod tests {
         let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
 
         let err = plugin
-            .generate_key(Algorithm::ES384, &NoAuth, &NoopProgress)
+            .generate_key_with_challenge(
+                Algorithm::ES384,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
             .await
             .expect_err("a P-256 key must not be recorded as ES384");
         assert!(matches!(err, WscdError::Crypto(_)), "got {err:?}");
@@ -1422,7 +1666,7 @@ mod tests {
             Algorithm::Bls12381G1Schnorr,
         ] {
             let err = plugin
-                .generate_key(algorithm, &NoAuth, &NoopProgress)
+                .generate_key_with_challenge(algorithm, &[0x42; 32], strict_policy(), &NoopProgress)
                 .await
                 .expect_err("must be refused");
             assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
@@ -1474,6 +1718,7 @@ mod tests {
             attestation_challenge: Option<&[u8]>,
             strong_box: bool,
             user_authentication_methods: &[String],
+            authentication_validity_seconds: u32,
             unlocked_device_required: bool,
         ) -> Result<AndroidKeystoreSecurityLevel> {
             self.0
@@ -1483,6 +1728,7 @@ mod tests {
                     attestation_challenge,
                     strong_box,
                     user_authentication_methods,
+                    authentication_validity_seconds,
                     unlocked_device_required,
                 )
                 .await
