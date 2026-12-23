@@ -1252,6 +1252,41 @@ mod tests {
         );
     }
 
+    /// A window with `biometric_weak` (Class 2) and `device_credential`
+    /// methods is the platform's documented window-compatible set: the
+    /// weak-biometric class CAN open a validity window, which is what makes
+    /// the one-biometric-prompt-per-flow policy possible without the
+    /// lockscreen credential UI (#183's PIN-pad design error, 2026-12-23).
+    #[tokio::test]
+    async fn a_validity_window_with_weak_biometric_methods_is_the_documented_shape() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        let policy = crate::types::KeyPolicy {
+            user_authentication_methods: vec![
+                crate::types::KeyPolicy::BIOMETRIC_WEAK.to_string(),
+                crate::types::KeyPolicy::DEVICE_CREDENTIAL.to_string(),
+            ],
+            authentication_validity_seconds: 30,
+            unlocked_device_required: true,
+        };
+        plugin
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                policy.clone(),
+                &NoopProgress,
+            )
+            .await
+            .unwrap();
+        let keys = fake.keys.lock().unwrap();
+        let key = keys.values().next().unwrap();
+        assert_eq!(
+            key.user_authentication_methods,
+            policy.user_authentication_methods
+        );
+        assert_eq!(key.authentication_validity_seconds, 30);
+    }
+
     /// A method this crate does not know is refused as the plugin's own
     /// `Unsupported` (issue #183: SDK callers distinguish it from a generic
     /// plugin failure) — an unenforceable policy must never silently
