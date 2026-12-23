@@ -146,6 +146,31 @@ fn legacy_unlocked_device_required() -> bool {
     true
 }
 
+/// Whether [`AndroidKeystorePlugin::from_state`]'s live reconciliation
+/// accepts a stored key's recorded authentication methods. `KeyProperties`
+/// has no `AUTH_BIOMETRIC_WEAK` bit (STRONG and DEVICE_CREDENTIAL only), so a
+/// key sealed with the biometric-window policy (`biometric_weak` +
+/// `device_credential`, #186) reports its biometric as the STRONG class live.
+/// The biometric CLASSES reconcile modulo the weak/strong naming; everything
+/// else must match exactly. Never lenient about a method the record does not
+/// name — that would let a keyless-policy state pass as an
+/// authentication-required one.
+fn methods_reconcile(live: &[String], stored: &[String]) -> bool {
+    fn classes(methods: &[String]) -> (bool, bool) {
+        // (a biometric class is present, the device credential is required)
+        (
+            methods.iter().any(|m| {
+                m == crate::types::KeyPolicy::BIOMETRIC
+                    || m == crate::types::KeyPolicy::BIOMETRIC_WEAK
+            }),
+            methods
+                .iter()
+                .any(|m| m == crate::types::KeyPolicy::DEVICE_CREDENTIAL),
+        )
+    }
+    classes(live) == classes(stored)
+}
+
 /// The algorithm of a record written before `StoredAndroidKey::algorithm`
 /// existed, when this plugin only made ES256 keys.
 fn legacy_algorithm() -> Algorithm {
@@ -221,7 +246,7 @@ impl AndroidKeystorePlugin {
             let live_certificates = callback.certificate_chain(&k.alias).await?;
             if live_jwk != k.public_key_jwk
                 || live_level != k.security_level
-                || live_methods != k.user_authentication_methods
+                || !methods_reconcile(&live_methods, &k.user_authentication_methods)
                 || live_certificates != k.certificates
             {
                 return Err(WscdError::Serialization(format!(
@@ -1692,6 +1717,91 @@ mod tests {
             .map(|k| (k.kid, k.algorithm))
             .collect();
         assert_eq!(restored, listed);
+    }
+
+    /// A biometric-window key (#186: `biometric_weak` + `device_credential`)
+    /// reconciles on restore even though the live Keystore cannot express the
+    /// weak class — `KeyProperties` has no `AUTH_BIOMETRIC_WEAK` bit, so the
+    /// real backend reports the same key's biometric as the STRONG class. The
+    /// 2026-12-23 on-device restore failed on exactly this and the wallet fell
+    /// back to a fresh registration, churning the instance key again.
+    #[tokio::test]
+    async fn a_biometric_window_keys_state_restores_when_the_live_backend_reports_strong() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        let policy = crate::types::KeyPolicy {
+            user_authentication_methods: vec![
+                crate::types::KeyPolicy::BIOMETRIC_WEAK.to_string(),
+                crate::types::KeyPolicy::DEVICE_CREDENTIAL.to_string(),
+            ],
+            authentication_validity_seconds: 30,
+            unlocked_device_required: true,
+        };
+        let key = plugin
+            .generate_key_with_challenge(Algorithm::ES256, &[0x42; 32], policy, &NoopProgress)
+            .await
+            .unwrap();
+        let sealed = plugin.export_state(&[7u8; 32]).unwrap();
+
+        // The real Keystore's report of the SAME key: the biometric as the
+        // STRONG class (no weak bit exists), the credential as itself.
+        {
+            let mut keys = fake.keys.lock().unwrap();
+            let entry = keys.values_mut().next().unwrap();
+            entry.user_authentication_methods = vec![
+                crate::types::KeyPolicy::BIOMETRIC.to_string(),
+                crate::types::KeyPolicy::DEVICE_CREDENTIAL.to_string(),
+            ];
+        }
+
+        let restored = AndroidKeystorePlugin::from_state(
+            Box::new(ArcCallback(fake.clone())),
+            &sealed,
+            &[7u8; 32],
+        )
+        .await
+        .expect("the weak-class naming must reconcile with the live STRONG report");
+        assert_eq!(restored.list_keys().await.unwrap()[0].kid.0, key.kid.0);
+    }
+
+    /// The reconciliation's leniency ends at the biometric-class naming: a
+    /// stored key that names authentication must not restore against a live
+    /// backend reporting none (that would let a keyless policy pass as an
+    /// authentication-required one).
+    #[tokio::test]
+    async fn a_stored_authentication_requirement_never_restores_as_keyless() {
+        let fake = std::sync::Arc::new(FakeCallback::new(true));
+        let plugin = AndroidKeystorePlugin::new(Box::new(ArcCallback(fake.clone())));
+        plugin
+            .generate_key_with_challenge(
+                Algorithm::ES256,
+                &[0x42; 32],
+                strict_policy(),
+                &NoopProgress,
+            )
+            .await
+            .unwrap();
+        let sealed = plugin.export_state(&[7u8; 32]).unwrap();
+
+        {
+            let mut keys = fake.keys.lock().unwrap();
+            keys.values_mut()
+                .next()
+                .unwrap()
+                .user_authentication_methods = vec![];
+        }
+
+        let err = match AndroidKeystorePlugin::from_state(
+            Box::new(ArcCallback(fake.clone())),
+            &sealed,
+            &[7u8; 32],
+        )
+        .await
+        {
+            Ok(_) => panic!("a live keyless report must not reconcile with a stored requirement"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, WscdError::Serialization(_)), "got {err:?}");
     }
 
     /// A host that makes a key on another curve than the one asked for is
