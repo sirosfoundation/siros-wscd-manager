@@ -66,6 +66,13 @@ struct StoredKey {
     pub_x: Vec<u8>,
     /// Public key y-coordinate (32 bytes, P-256).
     pub_y: Vec<u8>,
+    /// Whether the host's policy asked for per-use user presence at
+    /// generation (issue #185) — a RECORDED FACT, not a re-readable
+    /// property: CryptoKit cannot query a key's `SecAccessControl` after
+    /// creation, so restore trusts this field the way the android plugin
+    /// trusts its recorded biometric classes.
+    #[serde(default)]
+    user_presence: bool,
     created_at: i64,
 }
 
@@ -158,6 +165,75 @@ impl AppleSecureEnclavePlugin {
         state.keys.keys().map(|k| KeyId(k.clone())).collect()
     }
 
+    /// The policy-carrying generation (issue #185, the apple-se twin of
+    /// the android-keystore plugin's #183): the HOST's required
+    /// [`KeyPolicy`](crate::types::KeyPolicy) — on this platform resolved
+    /// to the key's `SecAccessControl` user-presence bit — travels to the
+    /// host callback, which bakes it into the key at creation (CryptoKit
+    /// has no post-creation policy). The generic
+    /// [`WscdPlugin::generate_key`](crate::traits::WscdPlugin::generate_key)
+    /// path cannot carry a policy and refuses; this is the only
+    /// generation path.
+    ///
+    /// No attestation challenge exists here — the twin's
+    /// `generate_key_with_challenge` binds Android's Key Attestation to
+    /// `SHA-256("siros-instance-key-v1" || C)`, but the Secure Enclave
+    /// has no per-key attestation; WIA's iOS evidence is the App Attest
+    /// assertion [`Self::attestation_chain`] produces, over its own
+    /// challenge, at reading time.
+    ///
+    /// Like the android twin's, a direct Rust caller must bind the
+    /// returned kid to `WscdManager` itself (`bind_keys`); the FFI entry
+    /// point (`generate_secure_enclave_key` in `ffi.rs`) already does.
+    pub async fn generate_key_with_policy(
+        &self,
+        policy: crate::types::KeyPolicy,
+        progress: &dyn ProgressCallback,
+    ) -> Result<GeneratedKey> {
+        // The host's policy, validated at the boundary — never a silent
+        // downgrade, never an invented default.
+        policy.validate_apple_se("apple-se")?;
+        let require_user_presence = policy
+            .user_authentication_methods
+            .iter()
+            .any(|method| method == crate::types::KeyPolicy::USER_PRESENCE);
+
+        progress
+            .on_progress(OperationProgress::Started {
+                operation: "generate_key".to_string(),
+            })
+            .await;
+
+        let key_tag = Self::random_key_tag();
+        let public_key = self
+            .callback
+            .generate_key(&key_tag, require_user_presence)
+            .await?;
+        let jwk = Self::public_key_jwk(&public_key.x, &public_key.y);
+        crate::security::validate_ec_public_jwk(&jwk, Algorithm::ES256)?;
+        let kid = crate::plugins::jwk_thumbprint(&jwk)?;
+        {
+            let mut state = self.lock_state();
+            state.keys.insert(
+                kid.clone(),
+                StoredKey {
+                    key_tag,
+                    pub_x: public_key.x,
+                    pub_y: public_key.y,
+                    user_presence: require_user_presence,
+                    created_at: crate::timeutil::now_unix(),
+                },
+            );
+        }
+
+        progress.on_progress(OperationProgress::Complete).await;
+
+        Ok(GeneratedKey {
+            kid: KeyId(kid),
+            public_key_jwk: jwk,
+        })
+    }
+
     fn public_key_jwk(x: &[u8], y: &[u8]) -> serde_json::Value {
         serde_json::json!({
             "kty": "EC",
@@ -211,46 +287,22 @@ impl WscdPlugin for AppleSecureEnclavePlugin {
 
     async fn generate_key(
         &self,
-        algorithm: Algorithm,
+        _algorithm: Algorithm,
         _auth: &dyn AuthCallback,
-        progress: &dyn ProgressCallback,
+        _progress: &dyn ProgressCallback,
     ) -> Result<GeneratedKey> {
-        if algorithm != Algorithm::ES256 {
-            return Err(WscdError::Unsupported {
-                plugin: self.id().to_string(),
-                op: format!("generate_key({algorithm})"),
-            });
-        }
-
-        progress
-            .on_progress(OperationProgress::Started {
-                operation: "generate_key".to_string(),
-            })
-            .await;
-
-        let key_tag = Self::random_key_tag();
-        let public_key = self.callback.generate_key(&key_tag).await?;
-        let jwk = Self::public_key_jwk(&public_key.x, &public_key.y);
-        crate::security::validate_ec_public_jwk(&jwk, Algorithm::ES256)?;
-        let kid = crate::plugins::jwk_thumbprint(&jwk)?;
-        {
-            let mut state = self.lock_state();
-            state.keys.insert(
-                kid.clone(),
-                StoredKey {
-                    key_tag,
-                    pub_x: public_key.x,
-                    pub_y: public_key.y,
-                    created_at: crate::timeutil::now_unix(),
-                },
-            );
-        }
-
-        progress.on_progress(OperationProgress::Complete).await;
-
-        Ok(GeneratedKey {
-            kid: KeyId(kid),
-            public_key_jwk: jwk,
+        // Policy is NEVER invented here (issue #185, #183's twin): the
+        // generic trait path has no policy to give, and a Secure Enclave
+        // key generated without the host's explicit user-presence choice
+        // would silently bake one — the exact violation this plugin's
+        // policy-carrying entry exists to end. Hosts use
+        // `generate_key_with_policy` (the FFI entry
+        // `generate_secure_enclave_key` reaches it).
+        Err(WscdError::Unsupported {
+            plugin: self.id().to_string(),
+            op: "generate_key without a host-supplied KeyPolicy (issue #185): \
+                 use generate_secure_enclave_key, which takes the policy as a REQUIRED parameter"
+                .to_string(),
         })
     }
 
@@ -508,6 +560,7 @@ mod tests {
         async fn generate_key(
             &self,
             key_tag: &str,
+            _require_user_presence: bool,
         ) -> Result<crate::callbacks::SecureEnclavePublicKey> {
             let n = self.next.fetch_add(1, Ordering::SeqCst);
             let mut secret = [0u8; 32];
@@ -560,6 +613,19 @@ mod tests {
         }
     }
 
+    /// A valid apple-se policy: user presence on or off (issue #185).
+    fn policy(user_presence: bool) -> crate::types::KeyPolicy {
+        crate::types::KeyPolicy {
+            user_authentication_methods: if user_presence {
+                vec![crate::types::KeyPolicy::USER_PRESENCE.to_string()]
+            } else {
+                Vec::new()
+            },
+            authentication_validity_seconds: 0,
+            unlocked_device_required: false,
+        }
+    }
+
     fn plugin() -> AppleSecureEnclavePlugin {
         AppleSecureEnclavePlugin::new(Box::new(FakeSecureEnclave::new()))
     }
@@ -575,8 +641,9 @@ mod tests {
         async fn generate_key(
             &self,
             key_tag: &str,
+            require_user_presence: bool,
         ) -> Result<crate::callbacks::SecureEnclavePublicKey> {
-            (**self).generate_key(key_tag).await
+            (**self).generate_key(key_tag, require_user_presence).await
         }
         async fn public_key(
             &self,
@@ -596,7 +663,7 @@ mod tests {
     async fn generates_a_key_and_reports_its_security_properties_honestly() {
         let plugin = plugin();
         let key = plugin
-            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(policy(true), &NoopProgress)
             .await
             .expect("generate_key should succeed");
 
@@ -619,28 +686,75 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_non_es256_algorithms() {
+    async fn rejects_the_policies_the_platform_cannot_enforce() {
         let plugin = plugin();
-        for algorithm in [Algorithm::EdDSA, Algorithm::Ed25519, Algorithm::Ed448] {
-            let err = plugin
-                .generate_key(algorithm, &FakeAuth, &NoopProgress)
-                .await
-                .expect_err("Edwards-curve keys have no Secure Enclave support");
-            assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
-        }
 
+        // The android vocabulary is not the Secure Enclave's.
         let err = plugin
-            .generate_key(Algorithm::Bls12381G1Schnorr, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(
+                crate::types::KeyPolicy {
+                    user_authentication_methods: vec![
+                        crate::types::KeyPolicy::BIOMETRIC.to_string()
+                    ],
+                    authentication_validity_seconds: 0,
+                    unlocked_device_required: false,
+                },
+                &NoopProgress,
+            )
             .await
-            .expect_err("BLS12-381 has no Secure Enclave support");
-        assert!(matches!(err, WscdError::Unsupported { .. }));
+            .expect_err("the Secure Enclave's only per-use method is user_presence");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+
+        // No validity-window key shape exists on this platform.
+        let err = plugin
+            .generate_key_with_policy(
+                crate::types::KeyPolicy {
+                    user_authentication_methods: vec![
+                        crate::types::KeyPolicy::USER_PRESENCE.to_string()
+                    ],
+                    authentication_validity_seconds: 30,
+                    unlocked_device_required: false,
+                },
+                &NoopProgress,
+            )
+            .await
+            .expect_err("no validity-window key shape");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+
+        // No unlocked-device rule either.
+        let err = plugin
+            .generate_key_with_policy(
+                crate::types::KeyPolicy {
+                    user_authentication_methods: vec![
+                        crate::types::KeyPolicy::USER_PRESENCE.to_string()
+                    ],
+                    authentication_validity_seconds: 0,
+                    unlocked_device_required: true,
+                },
+                &NoopProgress,
+            )
+            .await
+            .expect_err("no unlocked-device rule");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
+    }
+
+    #[tokio::test]
+    async fn the_generic_path_refuses_without_a_policy() {
+        // Policy is never invented (issue #185): the trait method has no
+        // policy source and must not silently bake one.
+        let plugin = plugin();
+        let err = plugin
+            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .await
+            .expect_err("the generic path must refuse");
+        assert!(matches!(err, WscdError::Unsupported { .. }), "got {err:?}");
     }
 
     #[tokio::test]
     async fn sign_routes_the_right_tag_to_the_callback() {
         let plugin = plugin();
         let key = plugin
-            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(policy(true), &NoopProgress)
             .await
             .unwrap();
 
@@ -700,7 +814,7 @@ mod tests {
         let enclave = std::sync::Arc::new(FakeSecureEnclave::new());
         let plugin = AppleSecureEnclavePlugin::new(Box::new(enclave.clone()));
         let key = plugin
-            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(policy(true), &NoopProgress)
             .await
             .unwrap();
         let key_tag = plugin
@@ -745,7 +859,7 @@ mod tests {
         let enclave = std::sync::Arc::new(FakeSecureEnclave::new());
         let plugin = AppleSecureEnclavePlugin::new(Box::new(enclave.clone()));
         let key = plugin
-            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(policy(true), &NoopProgress)
             .await
             .unwrap();
 
@@ -781,7 +895,7 @@ mod tests {
         let host = std::sync::Arc::new(FakeSecureEnclave::new());
         let plugin = AppleSecureEnclavePlugin::new(Box::new(host.clone()));
         let key = plugin
-            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(policy(true), &NoopProgress)
             .await
             .unwrap();
         let container = plugin.export_container(&[7u8; 32]).unwrap();
@@ -811,11 +925,11 @@ mod tests {
         let host = std::sync::Arc::new(FakeSecureEnclave::new());
         let plugin = AppleSecureEnclavePlugin::new(Box::new(host.clone()));
         plugin
-            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(policy(true), &NoopProgress)
             .await
             .unwrap();
         plugin
-            .generate_key(Algorithm::ES256, &FakeAuth, &NoopProgress)
+            .generate_key_with_policy(policy(true), &NoopProgress)
             .await
             .unwrap();
         let container = plugin.export_container(&[7u8; 32]).unwrap();

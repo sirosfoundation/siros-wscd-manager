@@ -460,6 +460,7 @@ async fn apple_se_coexists_with_a_second_independently_registered_plugin() {
         async fn generate_key(
             &self,
             _key_tag: &str,
+            _require_user_presence: bool,
         ) -> Result<siros_wscd_manager::SecureEnclavePublicKey> {
             self.public_key(_key_tag).await
         }
@@ -491,20 +492,34 @@ async fn apple_se_coexists_with_a_second_independently_registered_plugin() {
         ..Default::default()
     });
     manager.register_plugin(Arc::new(SoftkeyPlugin::new()));
-    manager.register_plugin(Arc::new(AppleSecureEnclavePlugin::new(Box::new(
-        FakeSecureEnclave,
-    ))));
+    let se_plugin = Arc::new(AppleSecureEnclavePlugin::new(Box::new(FakeSecureEnclave)));
+    manager.register_plugin(se_plugin.clone());
 
     // Generate on each plugin explicitly - both coexist on the one manager
-    // instance without either registration disturbing the other.
+    // instance without either registration disturbing the other. apple-se
+    // generates through its POLICY-carrying entry (issue #185: the generic
+    // policy-less path refuses) and binds - the FFI entry
+    // `generate_secure_enclave_key`'s own pattern.
     let soft_key = manager
         .generate_key_with_plugin("softkey", Algorithm::ES256, &StubAuth, &NoopProgress)
         .await
         .expect("softkey generation must still work with apple-se also registered");
-    let se_key = manager
-        .generate_key_with_plugin("apple-se", Algorithm::ES256, &StubAuth, &NoopProgress)
+    let se_key = se_plugin
+        .generate_key_with_policy(
+            siros_wscd_manager::KeyPolicy {
+                user_authentication_methods: vec![
+                    siros_wscd_manager::KeyPolicy::USER_PRESENCE.to_string()
+                ],
+                authentication_validity_seconds: 0,
+                unlocked_device_required: false,
+            },
+            &NoopProgress,
+        )
         .await
         .expect("apple-se generation must still work with softkey also registered");
+    manager
+        .bind_keys("apple-se", [se_key.kid.clone()])
+        .expect("the policy-carrying generation's key must bind to its plugin");
 
     // Each key routes to its OWN plugin, not the other's.
     let soft_sig = manager
@@ -619,6 +634,7 @@ async fn es384_requests_pass_over_the_secure_enclave_to_a_plugin_that_can_serve_
         async fn generate_key(
             &self,
             key_tag: &str,
+            _require_user_presence: bool,
         ) -> Result<siros_wscd_manager::SecureEnclavePublicKey> {
             self.public_key(key_tag).await
         }
@@ -672,6 +688,11 @@ async fn es384_requests_pass_over_the_secure_enclave_to_a_plugin_that_can_serve_
         .await
         .expect("softkey serves ES384");
     assert_eq!(es384.public_key_jwk["crv"], "P-384");
+    // Issue #185: the Secure Enclave refuses the POLICY-LESS generic path
+    // outright (its key shape bakes the host's user-presence choice, which
+    // `generate_key_for_level` cannot carry), so ES256 passes over it
+    // exactly like ES384 always did — a KA candidate that wants an
+    // apple-se key goes through a policy-carrying entry of its own.
     let es256 = manager
         .generate_key_for_level(
             CertificationLevel::Unattested,
@@ -681,13 +702,13 @@ async fn es384_requests_pass_over_the_secure_enclave_to_a_plugin_that_can_serve_
             &NoopProgress,
         )
         .await
-        .expect("the Secure Enclave serves ES256");
+        .expect("the candidate list still serves ES256");
 
     let keys = manager.list_keys().await.unwrap();
     let find = |kid: &KeyId| keys.iter().find(|k| &k.kid == kid).unwrap();
     assert_eq!(find(&es384.kid).plugin_id, "softkey");
+    assert_eq!(find(&es256.kid).plugin_id, "softkey");
     assert_eq!(find(&es384.kid).algorithm, Algorithm::ES384);
-    assert_eq!(find(&es256.kid).plugin_id, "apple-se");
     assert_eq!(find(&es256.kid).algorithm, Algorithm::ES256);
 
     let sig = manager

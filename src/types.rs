@@ -650,6 +650,53 @@ impl KeyPolicy {
         }
         Ok(())
     }
+
+    /// The Secure Enclave's own policy vocabulary (issue #185, #183's
+    /// twin): the platform's one per-use knob is the key's
+    /// `SecAccessControl` user-presence bit — `.userPresence` prompts on
+    /// every use (the iOS face of the eight-ceremonies-per-issuance cost);
+    /// without it the key signs silently, trading prompts for a weaker
+    /// attestation, and the backend's instance-key gate reads whichever
+    /// the host chose, which is the point.
+    pub const USER_PRESENCE: &str = "user_presence";
+
+    /// [`Self::validate`]'s Secure Enclave counterpart, for the `apple-se`
+    /// plugin's policy-carrying generation. Refuses the shapes that
+    /// platform cannot enforce, at the boundary — never a silent
+    /// downgrade: the Secure Enclave has no authentication validity
+    /// window (no `SecAccessControl` shape opens one), no unlocked-device
+    /// rule, and no method vocabulary beyond user presence.
+    pub fn validate_apple_se(&self, plugin_id: &str) -> Result<(), crate::error::WscdError> {
+        for method in &self.user_authentication_methods {
+            if method != Self::USER_PRESENCE {
+                return Err(crate::error::WscdError::Unsupported {
+                    plugin: plugin_id.to_string(),
+                    op: format!(
+                        "key policy with user authentication method '{method}': \
+                         the Secure Enclave's only per-use method is '{}'",
+                        Self::USER_PRESENCE,
+                    ),
+                });
+            }
+        }
+        if self.authentication_validity_seconds > 0 {
+            return Err(crate::error::WscdError::Unsupported {
+                plugin: plugin_id.to_string(),
+                op: format!(
+                    "key policy with a {}s authentication validity window: \
+                     the Secure Enclave has no validity-window key shape",
+                    self.authentication_validity_seconds,
+                ),
+            });
+        }
+        if self.unlocked_device_required {
+            return Err(crate::error::WscdError::Unsupported {
+                plugin: plugin_id.to_string(),
+                op: "key policy requiring an unlocked device: the Secure Enclave's key shape has no unlocked-device rule".to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(feature = "plugin-android-keystore")]

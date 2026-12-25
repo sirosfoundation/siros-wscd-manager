@@ -279,7 +279,19 @@ pub trait SecureEnclaveCallback: Send + Sync {
     /// `key_tag` (a caller-chosen Keychain tag, unique within this plugin's
     /// tag namespace). Returns the public key's uncompressed SEC1 (x, y)
     /// coordinates, 32 bytes each.
-    async fn generate_key(&self, key_tag: &str) -> Result<SecureEnclavePublicKey>;
+    ///
+    /// `require_user_presence` is the HOST's key policy (issue #185,
+    /// #183's twin), resolved from the required [`KeyPolicy`] the
+    /// generation entry validated: the host bakes it into the key's
+    /// `SecAccessControl` at creation — `.userPresence` prompts on every
+    /// use, its absence trades prompts for a weaker attestation — because
+    /// CryptoKit has no post-creation policy. The policy is never
+    /// invented by this crate.
+    async fn generate_key(
+        &self,
+        key_tag: &str,
+        require_user_presence: bool,
+    ) -> Result<SecureEnclavePublicKey>;
 
     /// Query the current public key for `key_tag`. Restore uses this to
     /// reconcile imported state before signing or deletion is enabled.

@@ -1045,7 +1045,15 @@ impl From<crate::preview_sign_protocol::CosePublicKey> for FfiPublicKey {
 #[cfg(feature = "plugin-apple-se")]
 #[uniffi::export(callback_interface)]
 pub trait FfiSecureEnclaveCallback: Send + Sync {
-    fn generate_key(&self, key_tag: String) -> Result<FfiSecureEnclavePublicKey, FfiWscdError>;
+    /// `require_user_presence` is the HOST's key policy (issue #185),
+    /// validated by the generation entry: the implementation bakes it
+    /// into the key's `SecAccessControl` at creation — CryptoKit has no
+    /// post-creation policy.
+    fn generate_key(
+        &self,
+        key_tag: String,
+        require_user_presence: bool,
+    ) -> Result<FfiSecureEnclavePublicKey, FfiWscdError>;
     fn public_key(&self, key_tag: String) -> Result<FfiSecureEnclavePublicKey, FfiWscdError>;
     fn sign(&self, key_tag: String, data: Vec<u8>) -> Result<Vec<u8>, FfiWscdError>;
     fn delete_key(&self, key_tag: String) -> Result<(), FfiWscdError>;
@@ -1354,9 +1362,10 @@ impl cb::SecureEnclaveCallback for SecureEnclaveCallbackBridge {
     async fn generate_key(
         &self,
         key_tag: &str,
+        require_user_presence: bool,
     ) -> crate::error::Result<cb::SecureEnclavePublicKey> {
         self.inner
-            .generate_key(key_tag.to_string())
+            .generate_key(key_tag.to_string(), require_user_presence)
             .map(|k| cb::SecureEnclavePublicKey { x: k.x, y: k.y })
             .map_err(secure_enclave_callback_error)
     }
@@ -2117,31 +2126,36 @@ impl FfiWscdManager {
 
 // ─── Android Keystore plugin registration ───────────────────────────────────
 
-/// The key policy a HOST supplies for an android-keystore key generation
-/// (issue #183): siros-wscd-manager NEVER invents one — every member is the
-/// host's decision, the Keystore bakes exactly these into the key and its
-/// attestation chain, and go-wallet-backend's instance-key gate reads them
-/// back (the trust decision stays the backend's). The SDKs expose this as
+/// The key policy a HOST supplies for a hardware-key generation (issue
+/// #183, its apple-se twin #185): siros-wscd-manager NEVER invents one —
+/// every member is the host's decision, the plugin bakes exactly these
+/// into the key (the Keystore into the key and its attestation chain;
+/// the Secure Enclave into the key's `SecAccessControl` user-presence
+/// bit), and go-wallet-backend's instance-key gate reads them back (the
+/// trust decision stays the backend's). The SDKs expose this as
 /// settings; the sample apps expose it in their settings UI. Generation
 /// entries take it as a REQUIRED parameter — there is no default.
-#[cfg(feature = "plugin-android-keystore")]
+#[cfg(any(feature = "plugin-android-keystore", feature = "plugin-apple-se"))]
 #[derive(Clone, Debug, uniffi::Record)]
 pub struct FfiKeyPolicy {
     /// Per-use user authentication methods: `"biometric"` (STRONG biometric
-    /// on Android) and/or `"device_credential"`. Empty = no per-use user
-    /// authentication.
+    /// on Android), `"biometric_weak"` (the window-compatible class) and/or
+    /// `"device_credential"` on android-keystore; `"user_presence"` on
+    /// apple-se (the Secure Enclave's only per-use method). Empty = no
+    /// per-use user authentication.
     pub user_authentication_methods: Vec<String>,
     /// Seconds one successful `"device_credential"` authentication unlocks
-    /// the key (0 = per-use authentication). A window > 0 is only valid with
-    /// `"device_credential"`-only methods: the platform has no validity
-    /// window for STRONG biometric keys — the crate refuses the combination
-    /// at the boundary, never a silent downgrade.
+    /// the key (0 = per-use authentication). A window > 0 is only valid
+    /// with `"device_credential"`-compatible methods, and only on
+    /// android-keystore — the Secure Enclave has no validity-window key
+    /// shape.
     pub authentication_validity_seconds: u32,
-    /// Whether the device must be unlocked at signing time.
+    /// Whether the device must be unlocked at signing time
+    /// (android-keystore; the Secure Enclave has no unlocked-device rule).
     pub unlocked_device_required: bool,
 }
 
-#[cfg(feature = "plugin-android-keystore")]
+#[cfg(any(feature = "plugin-android-keystore", feature = "plugin-apple-se"))]
 impl From<FfiKeyPolicy> for crate::types::KeyPolicy {
     fn from(policy: FfiKeyPolicy) -> Self {
         Self {
@@ -2319,6 +2333,56 @@ impl FfiWscdManager {
         mgr.register_plugin(Arc::new(plugin));
         *self.lock_inner() = mgr;
         Ok(())
+    }
+
+    /// Generate a Secure Enclave signing key under the HOST's key policy
+    /// (issue #185, the apple-se twin of #183's
+    /// [`generate_android_keystore_key_with_challenge`]).
+    ///
+    /// **WIA's instance-key path on iOS uses this entry.** The POLICY is
+    /// the host's, required and never invented: on this platform it
+    /// resolves to the key's `SecAccessControl` user-presence bit —
+    /// `user_presence` prompts on every use, its absence trades prompts
+    /// for a weaker attestation, and the backend's instance-key gate
+    /// reads whichever the host chose and decides. The platform's other
+    /// constraints are refused at the boundary, never silently dropped:
+    /// the Secure Enclave has no validity-window key shape and no
+    /// unlocked-device rule, and its only per-use method vocabulary is
+    /// `user_presence`. The generic `generate_key`/`generate_key_with_plugin`
+    /// paths have no policy source and are refused for this plugin.
+    ///
+    /// Unlike the android twin there is no attestation challenge: the
+    /// Secure Enclave carries no per-key attestation, and WIA's iOS
+    /// evidence is the App Attest assertion the plugin produces over its
+    /// own challenge at reading time.
+    pub fn generate_secure_enclave_key(
+        &self,
+        policy: FfiKeyPolicy,
+        progress: Box<dyn FfiProgressCallback>,
+    ) -> Result<FfiGeneratedKey, FfiWscdError> {
+        let progress_bridge = ProgressCallbackBridge(Arc::from(progress));
+        let policy: crate::types::KeyPolicy = policy.into();
+        let (_operation, mut mgr) = self.start_operation()?;
+        let plugin = mgr
+            .get_plugin_by_id("apple-se")
+            .map_err(|e| FfiWscdError::NoPlugin { msg: e.to_string() })?;
+        let apple_se = plugin
+            .as_any()
+            .downcast_ref::<crate::plugins::apple_secure_enclave::AppleSecureEnclavePlugin>()
+            .ok_or_else(|| FfiWscdError::Plugin {
+                msg: "apple-se plugin is not an AppleSecureEnclavePlugin".to_string(),
+            })?;
+        let result = self
+            .rt
+            .block_on(apple_se.generate_key_with_policy(policy, &progress_bridge))?;
+        // This bypasses `WscdManager::generate_key_on` (which every other
+        // generate path goes through), so the kid->plugin binding it
+        // normally records must be done here instead — the same reasoning
+        // as `generate_android_keystore_key_with_challenge`.
+        mgr.bind_keys("apple-se", [result.kid.clone()])
+            .map_err(|e| FfiWscdError::Plugin { msg: e.to_string() })?;
+        *self.lock_inner() = mgr;
+        Ok(result.into())
     }
 
     /// Register the Apple Secure Enclave plugin restored from a previously
@@ -3164,7 +3228,11 @@ mod apple_se_ffi_tests {
     // `register_apple_secure_enclave_plugin` - which takes ownership of
     // whatever it's given and otherwise leaves no way back in.
     impl FfiSecureEnclaveCallback for Arc<FakeHost> {
-        fn generate_key(&self, key_tag: String) -> Result<FfiSecureEnclavePublicKey, FfiWscdError> {
+        fn generate_key(
+            &self,
+            key_tag: String,
+            _require_user_presence: bool,
+        ) -> Result<FfiSecureEnclavePublicKey, FfiWscdError> {
             if let Some(e) = self.fail_with.lock().unwrap().clone() {
                 return Err(e);
             }
@@ -3310,6 +3378,16 @@ mod apple_se_ffi_tests {
         .unwrap()
     }
 
+    /// A valid apple-se policy for the FFI tests (issue #185): user
+    /// presence on — the strictest shape this platform offers.
+    fn apple_se_policy() -> FfiKeyPolicy {
+        FfiKeyPolicy {
+            user_authentication_methods: vec![crate::types::KeyPolicy::USER_PRESENCE.to_string()],
+            authentication_validity_seconds: 0,
+            unlocked_device_required: false,
+        }
+    }
+
     fn callbacks() -> (Box<dyn FfiAuthCallback>, Box<dyn FfiProgressCallback>) {
         (Box::new(StubAuth), Box::new(SilentProgress))
     }
@@ -3341,8 +3419,10 @@ mod apple_se_ffi_tests {
         m.register_apple_secure_enclave_plugin(Box::new(Arc::new(FakeHost::new())))
             .unwrap();
 
-        let (auth, progress) = callbacks();
-        let key = m.generate_key(FfiAlgorithm::ES256, auth, progress).unwrap();
+        let (_auth, progress) = callbacks();
+        let key = m
+            .generate_secure_enclave_key(apple_se_policy(), progress)
+            .unwrap();
 
         let (auth, progress) = callbacks();
         let sig = m
@@ -3385,8 +3465,8 @@ mod apple_se_ffi_tests {
             m.register_apple_secure_enclave_plugin(Box::new(host))
                 .unwrap();
 
-            let (auth, progress) = callbacks();
-            let err = match m.generate_key(FfiAlgorithm::ES256, auth, progress) {
+            let (_auth, progress) = callbacks();
+            let err = match m.generate_secure_enclave_key(apple_se_policy(), progress) {
                 Ok(_) => panic!("the fake host is configured to always fail"),
                 Err(e) => e,
             };
@@ -3417,8 +3497,10 @@ mod apple_se_ffi_tests {
         m.register_apple_secure_enclave_plugin(Box::new(host.clone()))
             .unwrap();
 
-        let (auth, progress) = callbacks();
-        let key = m.generate_key(FfiAlgorithm::ES256, auth, progress).unwrap();
+        let (_auth, progress) = callbacks();
+        let key = m
+            .generate_secure_enclave_key(apple_se_policy(), progress)
+            .unwrap();
 
         *host.fail_with.lock().unwrap() = Some(FfiWscdError::Callback {
             msg: "keychain busy".into(),
@@ -3464,9 +3546,9 @@ mod apple_se_ffi_tests {
         m1.register_apple_secure_enclave_plugin(Box::new(host.clone()))
             .unwrap();
 
-        let (auth, progress) = callbacks();
+        let (_auth, progress) = callbacks();
         let key = m1
-            .generate_key(FfiAlgorithm::ES256, auth, progress)
+            .generate_secure_enclave_key(apple_se_policy(), progress)
             .unwrap();
         let exported = m1.export_apple_secure_enclave_state(vec![7u8; 32]).unwrap();
 

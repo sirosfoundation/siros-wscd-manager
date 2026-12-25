@@ -45,7 +45,7 @@ pub use traits::WscdPlugin;
 pub use types::{
     ActivateLifecycleRequest, ActivationOutcome, Algorithm, AttestationChain, AttestationFormat,
     AuthMethod, CertificationLevel, DestroyLifecycleRequest, DestroyMode, DestructionOutcome,
-    FactorKind, GeneratedKey, KeyForm, KeyId, KeyInfo, KeyStorageType, LifecycleState,
+    FactorKind, GeneratedKey, KeyForm, KeyId, KeyInfo, KeyPolicy, KeyStorageType, LifecycleState,
     LifecycleStatus, MigrationResult, OperationProgress, RegisterLifecycleRequest,
     RegistrationOutcome, RotateLifecycleRequest, RotationOutcome, Secret, SecurityProperties,
     Signature,
