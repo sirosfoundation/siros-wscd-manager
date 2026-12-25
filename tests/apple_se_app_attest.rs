@@ -5,28 +5,8 @@ use base64ct::{Base64UrlUnpadded, Encoding};
 use sha2::Digest as _;
 use siros_wscd_manager::callbacks::{AppAttestAssertion, SecureEnclavePublicKey};
 use siros_wscd_manager::plugins::apple_secure_enclave::AppleSecureEnclavePlugin;
-use siros_wscd_manager::types::{Algorithm, AttestationFormat, CertificationLevel, KeyStorageType};
-use siros_wscd_manager::{
-    AuthCallback, NoopProgress, Result, Secret, SecureEnclaveCallback, WscdError, WscdPlugin,
-};
-
-struct UnusedAuth;
-
-#[async_trait]
-impl AuthCallback for UnusedAuth {
-    async fn request_pin(&self, _plugin_id: &str) -> Result<Secret> {
-        Err(WscdError::AuthCancelled)
-    }
-    async fn request_webauthn_assertion(
-        &self,
-        _plugin_id: &str,
-        _challenge: &[u8],
-        _rp_id: &str,
-        _allowed_credentials: &[Vec<u8>],
-    ) -> Result<Vec<u8>> {
-        Err(WscdError::AuthCancelled)
-    }
-}
+use siros_wscd_manager::types::{AttestationFormat, CertificationLevel, KeyStorageType};
+use siros_wscd_manager::{NoopProgress, Result, SecureEnclaveCallback, WscdError, WscdPlugin};
 
 struct FakeEnclave {
     assertion: Option<AppAttestAssertion>,
@@ -44,7 +24,11 @@ fn public_key() -> SecureEnclavePublicKey {
 
 #[async_trait]
 impl SecureEnclaveCallback for FakeEnclave {
-    async fn generate_key(&self, _key_tag: &str) -> Result<SecureEnclavePublicKey> {
+    async fn generate_key(
+        &self,
+        _key_tag: &str,
+        _require_user_presence: bool,
+    ) -> Result<SecureEnclavePublicKey> {
         Ok(public_key())
     }
     async fn public_key(&self, _key_tag: &str) -> Result<SecureEnclavePublicKey> {
@@ -85,7 +69,16 @@ async fn app_attest_assertion_binds_the_secure_enclave_key_thumbprint() {
         assertion: b"DCAppAttestService assertion".to_vec(),
     }));
     let key = plugin
-        .generate_key(Algorithm::ES256, &UnusedAuth, &NoopProgress)
+        .generate_key_with_policy(
+            siros_wscd_manager::KeyPolicy {
+                user_authentication_methods: vec![
+                    siros_wscd_manager::KeyPolicy::USER_PRESENCE.to_string()
+                ],
+                authentication_validity_seconds: 0,
+                unlocked_device_required: false,
+            },
+            &NoopProgress,
+        )
         .await
         .expect("Secure Enclave key");
     let chain = plugin
@@ -130,7 +123,14 @@ async fn app_attest_assertion_binds_the_secure_enclave_key_thumbprint() {
 async fn unavailable_app_attest_degrades_to_no_evidence() {
     let plugin = plugin(None);
     let key = plugin
-        .generate_key(Algorithm::ES256, &UnusedAuth, &NoopProgress)
+        .generate_key_with_policy(
+            siros_wscd_manager::KeyPolicy {
+                user_authentication_methods: Vec::new(),
+                authentication_validity_seconds: 0,
+                unlocked_device_required: false,
+            },
+            &NoopProgress,
+        )
         .await
         .unwrap();
     assert!(plugin.attestation_chain(&key.kid).await.unwrap().is_none());
